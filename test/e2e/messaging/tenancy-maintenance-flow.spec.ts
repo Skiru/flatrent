@@ -6,7 +6,7 @@ import { TypeOrmRentalUnitRepository } from '../../../src/tenancy/infrastructure
 import { TypeOrmTenancyInvitationRepository } from '../../../src/tenancy/infrastructure/persistence/typeorm-tenancy-invitation.repository';
 import { TypeOrmHandoverProtocolRepository } from '../../../src/tenancy/infrastructure/persistence/typeorm-handover-protocol.repository';
 import { TypeOrmTenancyRepository } from '../../../src/tenancy/infrastructure/persistence/typeorm-tenancy.repository';
-import { TypeOrmUnitOfWork } from '../../../src/tenancy/infrastructure/persistence/typeorm-unit-of-work';
+import { TypeOrmTenancyUnitOfWork } from '../../../src/tenancy/infrastructure/persistence/typeorm-unit-of-work';
 import { OutboxRelayService } from '../../../src/tenancy/infrastructure/messaging/outbox-relay.service';
 import { TenancyEventsConsumer } from '../../../src/maintenance/interfaces/sqs/tenancy-events.consumer';
 import { DynamoDBMaintenanceRepository } from '../../../src/maintenance/infrastructure/persistence/dynamodb-maintenance.repository';
@@ -58,7 +58,7 @@ describe('Asynchronous Tenancy-to-Maintenance Outbox-to-Inbox Integration Flow',
   let inviteRepo: TypeOrmTenancyInvitationRepository;
   let handoverRepo: TypeOrmHandoverProtocolRepository;
   let tenancyRepo: TypeOrmTenancyRepository;
-  let uow: TypeOrmUnitOfWork;
+  let uow: TypeOrmTenancyUnitOfWork;
 
   let outboxRelay: OutboxRelayService;
   let inboxConsumer: TenancyEventsConsumer;
@@ -89,7 +89,7 @@ describe('Asynchronous Tenancy-to-Maintenance Outbox-to-Inbox Integration Flow',
     inviteRepo = new TypeOrmTenancyInvitationRepository(tenancyDataSource.manager);
     handoverRepo = new TypeOrmHandoverProtocolRepository(tenancyDataSource.manager);
     tenancyRepo = new TypeOrmTenancyRepository(tenancyDataSource.manager);
-    uow = new TypeOrmUnitOfWork(tenancyDataSource.manager);
+    uow = new TypeOrmTenancyUnitOfWork(tenancyDataSource.manager);
 
     // 3. Initialize background services
     outboxRelay = new OutboxRelayService(
@@ -152,48 +152,55 @@ describe('Asynchronous Tenancy-to-Maintenance Outbox-to-Inbox Integration Flow',
     const tenancyId = crypto.randomUUID();
 
     // 1. Setup landlord unit in Tenancy DB
-    await unitRepo.save(new RentalUnit(unitId, ownerId, '789 Distributed Way'));
+    await uow.execute(async (tx) => {
+      await unitRepo.save(new RentalUnit(unitId, ownerId, '789 Distributed Way'), 0, tx);
 
-    // 2. Setup invitation
-    const expires = new Date(Date.now() + 86400000);
-    const invite = new TenancyInvitation(inviteId, unitId, 'tenant@dist.com', expires);
-    await inviteRepo.save(invite);
+      // 2. Setup invitation
+      const expires = new Date(Date.now() + 86400000);
+      const invite = new TenancyInvitation(inviteId, unitId, 'tenant@dist.com', expires);
+      await inviteRepo.save(invite, 0, tx);
+    });
 
     // 3. Accept invitation (creates reserved Tenancy)
-    invite.accept(new Date());
-    await inviteRepo.save(invite);
+    await uow.execute(async (tx) => {
+      const invite = await inviteRepo.findById(inviteId, tx);
+      invite!.accept(new Date());
+      await inviteRepo.save(invite!, 1, tx);
 
-    const tenancy = new Tenancy(
-      tenancyId,
-      unitId,
-      tenantId,
-      new Date(),
-      new Date(),
-      TenancyStatus.RESERVED,
-    );
-    await tenancyRepo.save(tenancy);
+      const tenancy = new Tenancy(
+        tenancyId,
+        unitId,
+        tenantId,
+        new Date(),
+        new Date(),
+        TenancyStatus.RESERVED,
+      );
+      await tenancyRepo.save(tenancy, 0, tx);
 
-    // 4. Complete handover protocol
-    const handover = new HandoverProtocol(handoverId, tenancyId);
-    handover.close();
-    await handoverRepo.save(handover);
+      // 4. Complete handover protocol
+      const handover = new HandoverProtocol(handoverId, tenancyId);
+      handover.close();
+      await handoverRepo.save(handover, 0, tx);
+    });
 
     // 5. Activate tenancy (records Domain Event and maps integration Outbox)
     const commandId = crypto.randomUUID();
     const correlationId = crypto.randomUUID();
 
-    await uow.runInTransaction(async (txManager) => {
-      const txTenancyRepo = new TypeOrmTenancyRepository(txManager);
-      const loadedTenancy = await txTenancyRepo.findById(tenancyId, txManager);
+    await uow.execute(
+      async (tx) => {
+        const loadedTenancy = await tenancyRepo.findById(tenancyId, tx);
+        const loadedHandover = await handoverRepo.findById(handoverId, tx);
 
-      loadedTenancy!.activate(handover, new Date().toISOString(), crypto.randomUUID());
+        loadedTenancy!.activate(loadedHandover!, new Date().toISOString(), crypto.randomUUID());
 
-      await txTenancyRepo.save(loadedTenancy!, {
-        transactionalEntityManager: txManager,
+        await tenancyRepo.save(loadedTenancy!, 1, tx);
+      },
+      {
         commandId,
         correlationId,
-      });
-    });
+      },
+    );
 
     // 6. Trigger Outbox Relay to publish to SNS
     const relayedCount = await outboxRelay.relayPendingMessages();

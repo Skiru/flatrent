@@ -1,9 +1,13 @@
 import { RefreshSession } from '../../domain/model/refresh-session.entity';
-import { SaveOptions } from '../../../shared/application/ports/save-options.interface';
+import { AuthTransaction } from './auth-unit-of-work.port';
 
 export interface RefreshSessionRepository {
-  findById(id: string, transactionalEntityManager?: unknown): Promise<RefreshSession | null>;
-  save(session: RefreshSession, options?: SaveOptions): Promise<void>;
-  revokeAllByUserId(userId: string, transactionalEntityManager?: unknown): Promise<void>;
+  findById(id: string, transaction?: AuthTransaction): Promise<RefreshSession | null>;
+  save(
+    session: RefreshSession,
+    expectedVersion: number,
+    transaction: AuthTransaction,
+  ): Promise<void>;
+  revokeAllByUserId(userId: string, transaction: AuthTransaction): Promise<void>;
 }
 export const REFRESH_SESSION_REPOSITORY_TOKEN = 'RefreshSessionRepository';

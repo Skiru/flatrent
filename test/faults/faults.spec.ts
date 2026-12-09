@@ -1,6 +1,7 @@
 import { authDataSource } from '../../src/auth/infrastructure/persistence/auth-data-source';
 import { tenancyDataSource } from '../../src/tenancy/infrastructure/persistence/tenancy-data-source';
 import { TypeOrmUserAccountRepository } from '../../src/auth/infrastructure/persistence/typeorm-user-account.repository';
+import { TypeOrmAuthUnitOfWork } from '../../src/auth/infrastructure/persistence/typeorm-unit-of-work';
 import { UserAccount, UserRole } from '../../src/auth/domain/model/user-account.aggregate';
 import { Email } from '../../src/auth/domain/model/email.value-object';
 import { DomainEventJournalEntity } from '../../src/auth/infrastructure/persistence/domain-event-journal.entity';
@@ -25,6 +26,7 @@ import * as crypto from 'crypto';
 
 describe('Fault Injection and Resiliency Certification', () => {
   let userRepo: TypeOrmUserAccountRepository;
+  let uow: TypeOrmAuthUnitOfWork;
   let ddbClient: DynamoDBClient;
   let sqsClient: SQSClient;
   let redisClient: Redis;
@@ -42,6 +44,7 @@ describe('Fault Injection and Resiliency Certification', () => {
     }
 
     userRepo = new TypeOrmUserAccountRepository(authDataSource.manager);
+    uow = new TypeOrmAuthUnitOfWork(authDataSource.manager);
 
     const awsConfig = {
       endpoint: 'http://localhost:4566',
@@ -117,9 +120,8 @@ describe('Fault Injection and Resiliency Certification', () => {
     });
 
     await expect(
-      authDataSource.transaction(async (txManager) => {
-        const txRepo = new TypeOrmUserAccountRepository(txManager);
-        await txRepo.save(user);
+      uow.execute(async (tx) => {
+        await userRepo.save(user, 0, tx);
       }),
     ).rejects.toThrow('Aggregate SQL Save Error Sim');
 
@@ -156,9 +158,8 @@ describe('Fault Injection and Resiliency Certification', () => {
     });
 
     await expect(
-      authDataSource.transaction(async (txManager) => {
-        const txRepo = new TypeOrmUserAccountRepository(txManager);
-        await txRepo.save(user);
+      uow.execute(async (tx) => {
+        await userRepo.save(user, 0, tx);
       }),
     ).rejects.toThrow('Journal SQL Save Error Sim');
 
@@ -197,9 +198,8 @@ describe('Fault Injection and Resiliency Certification', () => {
     });
 
     await expect(
-      authDataSource.transaction(async (txManager) => {
-        const txRepo = new TypeOrmUserAccountRepository(txManager);
-        await txRepo.save(user);
+      uow.execute(async (tx) => {
+        await userRepo.save(user, 0, tx);
       }),
     ).rejects.toThrow('Dispatch SQL Save Error Sim');
 
@@ -237,9 +237,8 @@ describe('Fault Injection and Resiliency Certification', () => {
     });
 
     await expect(
-      authDataSource.transaction(async (txManager) => {
-        const txRepo = new TypeOrmUserAccountRepository(txManager);
-        await txRepo.save(user);
+      uow.execute(async (tx) => {
+        await userRepo.save(user, 0, tx);
       }),
     ).rejects.toThrow('Outbox SQL Save Error Sim');
 
@@ -261,9 +260,8 @@ describe('Fault Injection and Resiliency Certification', () => {
       new Date().toISOString(),
     );
 
-    const run = authDataSource.manager.transaction(async (manager) => {
-      const repo = new TypeOrmUserAccountRepository(manager);
-      await repo.save(user);
+    const run = uow.execute(async (tx) => {
+      await userRepo.save(user, 0, tx);
       throw new Error('Generic Crash Simulation');
     });
 
@@ -288,7 +286,9 @@ describe('Fault Injection and Resiliency Certification', () => {
     );
 
     // Save user. It commits, but we DO NOT call local dispatcher.
-    await userRepo.save(user);
+    await uow.execute(async (tx) => {
+      await userRepo.save(user, 0, tx);
+    });
 
     // Verify user is in DB and dispatch is PENDING
     const userInDb = await authDataSource
@@ -871,7 +871,9 @@ describe('Fault Injection and Resiliency Certification', () => {
     );
 
     // Initial save (saves version 0)
-    await userRepo.save(user);
+    await uow.execute(async (tx) => {
+      await userRepo.save(user, 0, tx);
+    });
 
     // Mutate and record event (increases version to 1)
     user.changePassword('newhashedpw', new Date().toISOString(), crypto.randomUUID());
@@ -882,7 +884,9 @@ describe('Fault Injection and Resiliency Certification', () => {
     expect(pendingEvents[0].aggregateVersion).toBe(1);
 
     // Update save (saves version 1)
-    await userRepo.save(user);
+    await uow.execute(async (tx) => {
+      await userRepo.save(user, 1, tx);
+    });
 
     const row = await authDataSource
       .getRepository('UserAccountEntity')

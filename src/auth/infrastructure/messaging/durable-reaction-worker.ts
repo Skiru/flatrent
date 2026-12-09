@@ -1,103 +1,101 @@
 import { EntityManager } from 'typeorm';
 import { DomainReactionDeliveryEntity } from '../persistence/domain-reaction-delivery.entity';
-import { DomainEventJournalEntity } from '../persistence/domain-event-journal.entity';
-import { ReactionExecutor } from '../../../shared/application/ports/reaction-executor.interface';
-import { DomainEvent } from '../../../shared/domain/domain-event.interface';
+import { ProcessDomainReactionUseCase } from './process-reaction.use-case';
+import { ProcessDomainReactionCommand } from './process-reaction.command';
 
 export class DurableReactionWorker {
-  private readonly maxAttempts = 5;
-
   constructor(
     private readonly defaultEntityManager: EntityManager,
-    private readonly executors: readonly ReactionExecutor[],
+    private readonly useCase: ProcessDomainReactionUseCase,
   ) {}
 
   /**
-   * Scans and processes a single outstanding reliable local reaction delivery.
+   * Scans for pending/expired/retryable reaction delivery records,
+   * claims a batch atomically using skipped locks, and processes them
+   * individually by dispatching a ProcessDomainReactionCommand.
    */
-  public async processNextPendingDelivery(transactionalEntityManager?: unknown): Promise<boolean> {
-    const manager = (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
+  public async runOnce(): Promise<number> {
+    const batchSize = 10;
+    const leaseDurationMs = 30000; // 30 seconds lease
+    const now = new Date();
+    const leaseUntil = new Date(now.getTime() + leaseDurationMs);
+    const leaseOwner = `reaction-worker-${Math.random().toString(36).substring(2, 15)}`;
 
-    // Run within a transaction to claim and lock the delivery row
-    return manager.transaction(async (txManager) => {
-      const deliveryRepo = txManager.getRepository(DomainReactionDeliveryEntity);
-      const journalRepo = txManager.getRepository(DomainEventJournalEntity);
-
-      const now = new Date();
-
-      // Find one due delivery item
-      const delivery = await deliveryRepo
+    // 1. Claim candidates atomically
+    const claimedKeys = await this.defaultEntityManager.transaction(async (txManager) => {
+      const candidates = await txManager
+        .getRepository(DomainReactionDeliveryEntity)
         .createQueryBuilder('delivery')
+        .select(['delivery.eventId', 'delivery.reactionId', 'delivery.reactionVersion'])
+        .where('delivery.status = :pending', { pending: 'PENDING' })
+        .orWhere('(delivery.status = :processing AND delivery.leaseUntil < :now)', {
+          processing: 'PROCESSING',
+          now,
+        })
+        .orWhere('(delivery.status = :retry AND delivery.availableAt <= :now)', {
+          retry: 'RETRY',
+          now,
+        })
+        .orderBy('delivery.availableAt', 'ASC')
+        .limit(batchSize)
         .setLock('pessimistic_write')
-        .where('delivery.status IN (:...statuses)', { statuses: ['PENDING', 'RETRY'] })
-        .andWhere('delivery.available_at <= :now', { now })
-        .orderBy('delivery.available_at', 'ASC')
-        .getOne();
+        .setOnLocked('skip_locked')
+        .getMany();
 
-      if (!delivery) {
-        return false; // No work to do
+      if (candidates.length === 0) {
+        return [];
       }
 
-      // Claim row
-      delivery.status = 'PROCESSING';
-      delivery.attemptCount++;
-      await deliveryRepo.save(delivery);
-
-      // Load canonical event
-      const journalEvent = await journalRepo.findOne({ where: { eventId: delivery.eventId } });
-      if (!journalEvent) {
-        delivery.status = 'DEAD';
-        delivery.lastError = 'Canonical domain event not found in journal.';
-        await deliveryRepo.save(delivery);
-        return true;
+      // Claim them
+      for (const cand of candidates) {
+        await txManager
+          .getRepository(DomainReactionDeliveryEntity)
+          .createQueryBuilder()
+          .update(DomainReactionDeliveryEntity)
+          .set({
+            status: 'PROCESSING',
+            leaseOwner,
+            leaseUntil,
+          })
+          .where({
+            eventId: cand.eventId,
+            reactionId: cand.reactionId,
+            reactionVersion: cand.reactionVersion,
+          })
+          .execute();
       }
 
-      const domainEvent: DomainEvent = {
-        eventId: journalEvent.eventId,
-        eventType: journalEvent.eventType,
-        eventVersion: journalEvent.eventVersion,
-        occurredAt: journalEvent.occurredAt.toISOString(),
-        aggregateId: journalEvent.aggregateId,
-        aggregateType: journalEvent.aggregateType,
-        aggregateVersion: journalEvent.aggregateVersion,
-        payload: JSON.parse(journalEvent.payloadJson),
-      };
+      return candidates.map((c) => ({
+        eventId: c.eventId,
+        reactionId: c.reactionId,
+        reactionVersion: c.reactionVersion,
+      }));
+    });
 
-      // Resolve the exact executor
-      const executor = this.executors.find(
-        (ex) => ex.reactionId === delivery.reactionId && ex.version === delivery.reactionVersion,
+    if (claimedKeys.length === 0) {
+      return 0;
+    }
+
+    // 2. Process each claimed reaction individually
+    for (const key of claimedKeys) {
+      const command = new ProcessDomainReactionCommand(
+        key.eventId,
+        key.reactionId,
+        key.reactionVersion,
       );
 
-      if (!executor) {
-        delivery.status = 'DEAD';
-        delivery.lastError = `No registered ReactionExecutor found for reactionId ${delivery.reactionId} v${delivery.reactionVersion}`;
-        await deliveryRepo.save(delivery);
-        return true;
-      }
+      // Invoke the targeted command use case directly
+      await this.useCase.execute(command);
+    }
 
-      try {
-        // Execute the business effect and update status in the SAME transaction!
-        await executor.execute(domainEvent, txManager);
+    return claimedKeys.length;
+  }
 
-        delivery.status = 'SUCCEEDED';
-        delivery.processedAt = new Date();
-        delivery.lastError = null;
-        await deliveryRepo.save(delivery);
-      } catch (err: unknown) {
-        if (delivery.attemptCount >= this.maxAttempts) {
-          delivery.status = 'DEAD';
-        } else {
-          delivery.status = 'RETRY';
-          // Exponential backoff with random jitter: (2^attempts * 1000) + random_jitter
-          const backoffSec = Math.pow(2, delivery.attemptCount);
-          const jitterMs = Math.floor(Math.random() * 1000);
-          delivery.availableAt = new Date(Date.now() + backoffSec * 1000 + jitterMs);
-        }
-        delivery.lastError = err instanceof Error ? err.message : String(err);
-        await deliveryRepo.save(delivery);
-      }
-
-      return true;
-    });
+  /**
+   * For backwards compatibility or triggers
+   */
+  public async processNextPendingDelivery(): Promise<boolean> {
+    const processedCount = await this.runOnce();
+    return processedCount > 0;
   }
 }

@@ -1,6 +1,6 @@
 import { authDataSource } from '../../src/auth/infrastructure/persistence/auth-data-source';
 import { TypeOrmUserAccountRepository } from '../../src/auth/infrastructure/persistence/typeorm-user-account.repository';
-import { TypeOrmUnitOfWork } from '../../src/auth/infrastructure/persistence/typeorm-unit-of-work';
+import { TypeOrmAuthUnitOfWork } from '../../src/auth/infrastructure/persistence/typeorm-unit-of-work';
 import { UserAccount, UserRole } from '../../src/auth/domain/model/user-account.aggregate';
 import { Email } from '../../src/auth/domain/model/email.value-object';
 import { DomainEventJournalEntity } from '../../src/auth/infrastructure/persistence/domain-event-journal.entity';
@@ -11,20 +11,18 @@ import * as crypto from 'crypto';
 
 describe('Auth Bounded Context Database Integration Tests', () => {
   let userRepo: TypeOrmUserAccountRepository;
-  let uow: TypeOrmUnitOfWork;
+  let uow: TypeOrmAuthUnitOfWork;
 
   beforeAll(async () => {
-    // 1. Initialize DataSource pointing to the live local MiniStack RDS
     if (!authDataSource.isInitialized) {
       await authDataSource.initialize();
     }
 
-    // 2. Clear tables from potential previous runs to guarantee clean state
     await authDataSource.dropDatabase();
     await authDataSource.runMigrations();
 
     userRepo = new TypeOrmUserAccountRepository(authDataSource.manager);
-    uow = new TypeOrmUnitOfWork(authDataSource.manager);
+    uow = new TypeOrmAuthUnitOfWork(authDataSource.manager);
   });
 
   afterAll(async () => {
@@ -34,7 +32,6 @@ describe('Auth Bounded Context Database Integration Tests', () => {
   });
 
   beforeEach(async () => {
-    // Truncate all tables before each test case
     await authDataSource.query('TRUNCATE TABLE user_accounts CASCADE');
     await authDataSource.query('TRUNCATE TABLE refresh_sessions CASCADE');
     await authDataSource.query('TRUNCATE TABLE domain_event_journal CASCADE');
@@ -55,8 +52,10 @@ describe('Auth Bounded Context Database Integration Tests', () => {
       new Date().toISOString(),
     );
 
-    // Save
-    await userRepo.save(user);
+    // Save using UnitOfWork to get transaction
+    await uow.execute(async (tx) => {
+      await userRepo.save(user, 0, tx);
+    });
 
     // Load
     const loaded = await userRepo.findById(userId);
@@ -71,24 +70,25 @@ describe('Auth Bounded Context Database Integration Tests', () => {
     const commandId = crypto.randomUUID();
     const correlationId = crypto.randomUUID();
 
-    await uow.runInTransaction(async (txManager) => {
-      const txUserRepo = new TypeOrmUserAccountRepository(txManager);
-      const user = UserAccount.register(
-        userId,
-        Email.create('tenant@flatren.com'),
-        'passwordHash',
-        UserRole.TENANT,
-        crypto.randomUUID(),
-        new Date().toISOString(),
-      );
+    await uow.execute(
+      async (tx) => {
+        const user = UserAccount.register(
+          userId,
+          Email.create('tenant@flatren.com'),
+          'passwordHash',
+          UserRole.TENANT,
+          crypto.randomUUID(),
+          new Date().toISOString(),
+        );
 
-      // Saves user and atomically serializes recorded events to Journal, Dispatches, and Outbox!
-      await txUserRepo.save(user, {
-        transactionalEntityManager: txManager,
+        // Saves user and atomically serializes recorded events to Journal, Dispatches, and Outbox!
+        await userRepo.save(user, 0, tx);
+      },
+      {
         commandId,
         correlationId,
-      });
-    });
+      },
+    );
 
     // Verify all saved successfully
     const userExists = await userRepo.findById(userId);
@@ -111,8 +111,7 @@ describe('Auth Bounded Context Database Integration Tests', () => {
   it('should roll back all writes if transaction callback fails, preserving integrity and leaving no orphans', async () => {
     const userId = crypto.randomUUID();
 
-    const task = uow.runInTransaction(async (txManager) => {
-      const txUserRepo = new TypeOrmUserAccountRepository(txManager);
+    const task = uow.execute(async (tx) => {
       const user = UserAccount.register(
         userId,
         Email.create('fail@flatren.com'),
@@ -122,7 +121,7 @@ describe('Auth Bounded Context Database Integration Tests', () => {
         new Date().toISOString(),
       );
 
-      await txUserRepo.save(user, { transactionalEntityManager: txManager });
+      await userRepo.save(user, 0, tx);
 
       // Intentionally raise an error to trigger rollback!
       throw new Error('Simulation of unexpected write error');
@@ -152,18 +151,30 @@ describe('Auth Bounded Context Database Integration Tests', () => {
       new Date().toISOString(),
     );
 
-    await userRepo.save(user); // Version in DB is now 0
+    // Save new (loaded version 0, mutated version 1)
+    await uow.execute(async (tx) => {
+      await userRepo.save(user, 0, tx);
+    });
 
-    const client1User = await userRepo.findById(userId); // Loads version 0
-    const client2User = await userRepo.findById(userId); // Loads version 0
+    const client1User = await userRepo.findById(userId); // Loads version 1
+    const client2User = await userRepo.findById(userId); // Loads version 1
+
+    expect(client1User!.getVersion()).toBe(1);
+    expect(client2User!.getVersion()).toBe(1);
 
     // Client 1 block/mutates user account first
-    client1User!.block();
-    await userRepo.save(client1User!); // Version in DB is now 1
+    client1User!.block(); // Increments version from 1 to 2
+    await uow.execute(async (tx) => {
+      await userRepo.save(client1User!, 1, tx); // Version in DB becomes 2
+    });
 
-    // Client 2 attempts to mutate stale version 0 and must fail due to OCC mismatch check
-    client2User!.block();
-    await expect(userRepo.save(client2User!)).rejects.toThrow();
+    // Client 2 attempts to mutate stale version 1 and must fail due to OCC mismatch check
+    client2User!.block(); // Increments version from 1 to 2
+    const concurrentAttempt = uow.execute(async (tx) => {
+      await userRepo.save(client2User!, 1, tx); // Should throw because version in DB is now 2
+    });
+
+    await expect(concurrentAttempt).rejects.toThrow(/Optimistic Lock/);
   });
 
   it('should safely recover committed domain events on dispatcher crash-recovery run', async () => {
@@ -171,8 +182,7 @@ describe('Auth Bounded Context Database Integration Tests', () => {
     const dispatcher = new LocalEventDispatcher(authDataSource.manager);
 
     // Save user account with domain events, but DO NOT run dispatcher yet
-    await uow.runInTransaction(async (txManager) => {
-      const txUserRepo = new TypeOrmUserAccountRepository(txManager);
+    await uow.execute(async (tx) => {
       const user = UserAccount.register(
         userId,
         Email.create('crash-dispatch@flatren.com'),
@@ -181,12 +191,12 @@ describe('Auth Bounded Context Database Integration Tests', () => {
         crypto.randomUUID(),
         new Date().toISOString(),
       );
-      await txUserRepo.save(user, { transactionalEntityManager: txManager });
+      await userRepo.save(user, 0, tx);
     });
 
     // At this point, the transaction successfully committed, but event remains undispatched (PENDING).
     // Let's invoke the dispatcher now (simulating crash-recovery startup run).
-    await dispatcher.dispatchPendingEvents();
+    await dispatcher.runOnce();
 
     const dispatches = await authDataSource.getRepository(LocalEventDispatchEntity).find();
     expect(dispatches.length).toBe(1);

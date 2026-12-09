@@ -1,14 +1,100 @@
 import { EntityManager } from 'typeorm';
-import { UnitOfWork } from '../../../shared/application/ports/unit-of-work.interface';
+import {
+  AuthTransaction,
+  AuthUnitOfWork,
+  CommittedUnitOfWorkResult,
+  AuthUnitOfWorkOptions,
+} from '../../application/ports/auth-unit-of-work.port';
+import { DomainEvent } from '../../../shared/domain/domain-event.interface';
+import { Injectable } from '@nestjs/common';
+import { EventBus } from '@nestjs/cqrs';
 
-export class TypeOrmUnitOfWork implements UnitOfWork {
-  constructor(private readonly entityManager: EntityManager) {}
+interface AggregateWithPending {
+  peekPendingDomainEvents(): readonly DomainEvent[];
+  acknowledgeCommittedDomainEvents(eventIds: readonly string[]): void;
+}
 
-  public async runInTransaction<T>(
-    work: (transactionalEntityManager: EntityManager) => Promise<T>,
-  ): Promise<T> {
-    return this.entityManager.transaction(async (transactionalEntityManager) => {
-      return work(transactionalEntityManager);
+export class TypeOrmAuthTransaction implements AuthTransaction {
+  readonly module = 'auth';
+  readonly opaqueId: string;
+  readonly commandId: string;
+  readonly correlationId: string;
+  readonly causationId?: string;
+  private readonly registeredAggregates: AggregateWithPending[] = [];
+
+  constructor(
+    public readonly entityManager: EntityManager,
+    options?: AuthUnitOfWorkOptions,
+  ) {
+    this.opaqueId = Math.random().toString(36).substring(2, 15);
+    const zeroUuid = '00000000-0000-0000-0000-000000000000';
+    this.commandId = options?.commandId || zeroUuid;
+    this.correlationId = options?.correlationId || zeroUuid;
+    this.causationId = options?.causationId;
+  }
+
+  registerAggregate(aggregate: unknown): void {
+    const agg = aggregate as AggregateWithPending;
+    if (
+      agg &&
+      typeof agg.peekPendingDomainEvents === 'function' &&
+      !this.registeredAggregates.includes(agg)
+    ) {
+      this.registeredAggregates.push(agg);
+    }
+  }
+
+  getRegisteredAggregates(): unknown[] {
+    return this.registeredAggregates;
+  }
+}
+
+@Injectable()
+export class TypeOrmAuthUnitOfWork implements AuthUnitOfWork {
+  constructor(
+    private readonly defaultEntityManager: EntityManager,
+    private readonly eventBus?: EventBus,
+  ) {}
+
+  public async execute<T>(
+    work: (transaction: AuthTransaction) => Promise<T>,
+    options?: AuthUnitOfWorkOptions,
+  ): Promise<CommittedUnitOfWorkResult<T>> {
+    const committedEvents: DomainEvent[] = [];
+    let registeredAggregates: unknown[] = [];
+
+    const result = await this.defaultEntityManager.transaction(async (manager) => {
+      const tx = new TypeOrmAuthTransaction(manager, options);
+      const res = await work(tx);
+
+      registeredAggregates = tx.getRegisteredAggregates();
+      for (const rawAgg of registeredAggregates) {
+        const agg = rawAgg as AggregateWithPending;
+        committedEvents.push(...agg.peekPendingDomainEvents());
+      }
+
+      return res;
     });
+
+    for (const rawAgg of registeredAggregates) {
+      const agg = rawAgg as AggregateWithPending;
+      const eventIds = agg.peekPendingDomainEvents().map((e) => e.eventId);
+      agg.acknowledgeCommittedDomainEvents(eventIds);
+    }
+
+    if (this.eventBus && committedEvents.length > 0) {
+      for (const event of committedEvents) {
+        try {
+          await this.eventBus.publish(event);
+        } catch (err) {
+          console.error(`Post-commit EventBus publish failed for event ${event.eventId}:`, err);
+        }
+      }
+    }
+
+    return {
+      result,
+      committedEvents,
+    };
   }
 }

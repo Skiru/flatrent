@@ -15,12 +15,60 @@ import { GetCurrentActorQuery } from './queries/get-current-actor/get-current-ac
 import { UserRole } from '../domain/model/user-account.aggregate';
 import { RefreshSessionTokenReuseDetectedError } from '../domain/model/refresh-session.entity';
 import {
+  AuthUnitOfWork,
+  AuthTransaction,
+  CommittedUnitOfWorkResult,
+} from './ports/auth-unit-of-work.port';
+import {
   MockUserAccountRepository,
   MockRefreshSessionRepository,
   MockPasswordHasher,
   MockIdGenerator,
   MockClock,
 } from '../../shared/application/test-utils';
+
+class FakeAuthTransaction implements AuthTransaction {
+  readonly module = 'auth';
+  readonly opaqueId = 'fake-opaque-id';
+  readonly commandId = 'fake-command-id';
+  readonly correlationId = 'fake-correlation-id';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly registeredAggregates: any[] = [];
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  registerAggregate(aggregate: any): void {
+    if (!this.registeredAggregates.includes(aggregate)) {
+      this.registeredAggregates.push(aggregate);
+    }
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  getRegisteredAggregates(): any[] {
+    return this.registeredAggregates;
+  }
+}
+
+class FakeAuthUnitOfWork implements AuthUnitOfWork {
+  async execute<T>(
+    work: (transaction: AuthTransaction) => Promise<T>,
+  ): Promise<CommittedUnitOfWorkResult<T>> {
+    const tx = new FakeAuthTransaction();
+    const result = await work(tx);
+    const registeredAggregates = tx.getRegisteredAggregates();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const committedEvents: any[] = [];
+    for (const agg of registeredAggregates) {
+      committedEvents.push(...agg.peekPendingDomainEvents());
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const eventIds = agg.peekPendingDomainEvents().map((e: any) => e.eventId);
+      agg.acknowledgeCommittedDomainEvents(eventIds);
+    }
+    return {
+      result,
+      committedEvents,
+    };
+  }
+}
 
 describe('Auth Context Application Use Cases', () => {
   let userRepo: MockUserAccountRepository;
@@ -44,12 +92,20 @@ describe('Auth Context Application Use Cases', () => {
     idGen = new MockIdGenerator();
     clock = new MockClock();
 
-    registerUseCase = new RegisterUserUseCase(userRepo, passwordHasher, idGen, clock);
-    loginUseCase = new LoginUseCase(userRepo, sessionRepo, passwordHasher, idGen, clock);
-    refreshUseCase = new RefreshTokenUseCase(sessionRepo, userRepo, passwordHasher, idGen, clock);
-    logoutUseCase = new LogoutUseCase(sessionRepo);
-    changePasswordUseCase = new ChangePasswordUseCase(userRepo, passwordHasher, idGen, clock);
-    revokeSessionsUseCase = new RevokeSessionsUseCase(sessionRepo);
+    const uow = new FakeAuthUnitOfWork();
+    registerUseCase = new RegisterUserUseCase(userRepo, passwordHasher, idGen, clock, uow);
+    loginUseCase = new LoginUseCase(userRepo, sessionRepo, passwordHasher, idGen, clock, uow);
+    refreshUseCase = new RefreshTokenUseCase(
+      sessionRepo,
+      userRepo,
+      passwordHasher,
+      idGen,
+      clock,
+      uow,
+    );
+    logoutUseCase = new LogoutUseCase(sessionRepo, uow);
+    changePasswordUseCase = new ChangePasswordUseCase(userRepo, passwordHasher, idGen, clock, uow);
+    revokeSessionsUseCase = new RevokeSessionsUseCase(sessionRepo, uow);
     getCurrentActorUseCase = new GetCurrentActorUseCase(userRepo);
   });
 

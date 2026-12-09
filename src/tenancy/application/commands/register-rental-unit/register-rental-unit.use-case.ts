@@ -4,24 +4,32 @@ import {
   RegisterRentalUnitCommand,
   RegisterRentalUnitResult,
 } from './register-rental-unit.command';
+import { TenancyUnitOfWork } from '../../ports/tenancy-unit-of-work.port';
 
 export class RegisterRentalUnitUseCase {
-  constructor(private readonly rentalUnitRepository: RentalUnitRepository) {}
+  constructor(
+    private readonly rentalUnitRepository: RentalUnitRepository,
+    private readonly unitOfWork: TenancyUnitOfWork,
+  ) {}
 
   public async execute(command: RegisterRentalUnitCommand): Promise<RegisterRentalUnitResult> {
-    const existing = await this.rentalUnitRepository.findById(command.id);
-    if (existing) {
-      throw new Error('Rental unit already registered with this ID.');
-    }
+    const uowResult = await this.unitOfWork.execute(async (tx) => {
+      const existing = await this.rentalUnitRepository.findById(command.id, tx);
+      if (existing) {
+        throw new Error('Rental unit already registered with this ID.');
+      }
 
-    const unit = new RentalUnit(command.id, command.ownerId, command.address);
-    await this.rentalUnitRepository.save(unit);
+      const unit = new RentalUnit(command.id, command.ownerId, command.address);
+      await this.rentalUnitRepository.save(unit, 0, tx);
 
-    return {
-      id: unit.id,
-      ownerId: unit.getOwnerId(),
-      address: unit.getAddress(),
-    };
+      return {
+        id: unit.id,
+        ownerId: unit.getOwnerId(),
+        address: unit.getAddress(),
+      };
+    });
+
+    return uowResult.result;
   }
 }
 export class RentalUnitNotFoundError extends Error {

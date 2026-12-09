@@ -3,68 +3,73 @@ import { RefreshSessionRepository } from '../../application/ports/refresh-sessio
 import { RefreshSession } from '../../domain/model/refresh-session.entity';
 import { RefreshSessionEntity } from './refresh-session.entity';
 import { RefreshSessionMapper } from './refresh-session.mapper';
-import { SaveOptions } from '../../../shared/application/ports/save-options.interface';
+import { AuthTransaction } from '../../application/ports/auth-unit-of-work.port';
+import { TypeOrmAuthTransaction } from './typeorm-unit-of-work';
 import { EventPersistenceHelper } from './event-persistence.helper';
+import { OptimisticConcurrencyError } from '../../../shared/domain/optimistic-concurrency.error';
 
 export class TypeOrmRefreshSessionRepository implements RefreshSessionRepository {
   constructor(private readonly defaultEntityManager: EntityManager) {}
 
-  private getRepository(transactionalEntityManager?: unknown) {
-    const manager = (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
-    return manager.getRepository(RefreshSessionEntity);
+  private getManager(transaction?: AuthTransaction): EntityManager {
+    return transaction
+      ? (transaction as TypeOrmAuthTransaction).entityManager
+      : this.defaultEntityManager;
   }
 
-  private getManager(transactionalEntityManager?: unknown): EntityManager {
-    return (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
-  }
-
-  public async findById(
-    id: string,
-    transactionalEntityManager?: unknown,
-  ): Promise<RefreshSession | null> {
-    const repo = this.getRepository(transactionalEntityManager);
-    const entity = await repo.findOne({ where: { id } });
+  public async findById(id: string, transaction?: AuthTransaction): Promise<RefreshSession | null> {
+    const manager = this.getManager(transaction);
+    const entity = await manager.findOne(RefreshSessionEntity, { where: { id } });
     return entity ? RefreshSessionMapper.toDomain(entity) : null;
   }
 
-  public async save(session: RefreshSession, options?: SaveOptions): Promise<void> {
-    const txManager = this.getManager(options?.transactionalEntityManager);
-    const repo = txManager.getRepository(RefreshSessionEntity);
+  public async save(
+    session: RefreshSession,
+    expectedVersion: number,
+    transaction: AuthTransaction,
+  ): Promise<void> {
+    const tx = transaction as TypeOrmAuthTransaction;
+    const repo = tx.entityManager.getRepository(RefreshSessionEntity);
     const entity = RefreshSessionMapper.toEntity(session);
 
-    const currentVersion = session.getVersion();
-    const existing = await repo.findOne({ where: { id: session.id } });
-    if (existing) {
-      if (existing.version !== currentVersion) {
-        throw new Error('Optimistic Lock Conflict: version mismatch.');
-      }
-      entity.version = currentVersion + 1;
-      await repo.save(entity);
-      session.incrementVersion(); // Increment ONLY on update!
+    if (expectedVersion === 0) {
+      await repo.insert(entity);
     } else {
-      entity.version = 0;
-      await repo.save(entity);
+      const result = await repo.update(
+        { id: session.id, version: expectedVersion },
+        {
+          userId: entity.userId,
+          tokenHash: entity.tokenHash,
+          expiresAt: entity.expiresAt,
+          isRevoked: entity.isRevoked,
+          version: entity.version, // setting to session.getVersion(), which is N+1
+        },
+      );
+
+      if (result.affected === 0) {
+        throw new OptimisticConcurrencyError(
+          `Optimistic Lock Conflict: RefreshSession ${session.id} has version mismatch (expected ${expectedVersion}).`,
+        );
+      }
     }
 
-    // Save pending domain events, reaction deliveries, and outbox atomically
+    tx.registerAggregate(session);
+
     const pendingEvents = session.peekPendingDomainEvents();
     if (pendingEvents.length > 0) {
       await EventPersistenceHelper.persistEvents(
         pendingEvents,
-        txManager,
-        options?.commandId || '00000000-0000-0000-0000-000000000000',
-        options?.correlationId || '00000000-0000-0000-0000-000000000000',
-        options?.causationId,
+        tx.entityManager,
+        tx.commandId,
+        tx.correlationId,
+        tx.causationId,
       );
-      session.acknowledgeCommittedDomainEvents(pendingEvents.map((e) => e.eventId));
     }
   }
 
-  public async revokeAllByUserId(
-    userId: string,
-    transactionalEntityManager?: unknown,
-  ): Promise<void> {
-    const repo = this.getRepository(transactionalEntityManager);
+  public async revokeAllByUserId(userId: string, transaction: AuthTransaction): Promise<void> {
+    const tx = transaction as TypeOrmAuthTransaction;
+    const repo = tx.entityManager.getRepository(RefreshSessionEntity);
     await repo.update({ userId }, { isRevoked: true });
   }
 }

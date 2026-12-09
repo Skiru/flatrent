@@ -48,13 +48,17 @@ export class MockPasswordHasher implements PasswordHasher {
   }
 }
 
+interface AggregateRegistrar {
+  registerAggregate(aggregate: unknown): void;
+}
+
 export class MockUserAccountRepository implements UserAccountRepository {
   public users = new Map<string, UserAccount>();
 
-  public async findById(id: string): Promise<UserAccount | null> {
+  public async findById(id: string, _transaction?: unknown): Promise<UserAccount | null> {
     return this.users.get(id) || null;
   }
-  public async findByEmail(email: Email): Promise<UserAccount | null> {
+  public async findByEmail(email: Email, _transaction?: unknown): Promise<UserAccount | null> {
     for (const user of this.users.values()) {
       if (user.getEmail().equals(email)) {
         return user;
@@ -62,21 +66,41 @@ export class MockUserAccountRepository implements UserAccountRepository {
     }
     return null;
   }
-  public async save(user: UserAccount): Promise<void> {
+  public async save(
+    user: UserAccount,
+    _expectedVersion: number,
+    transaction: unknown,
+  ): Promise<void> {
     this.users.set(user.id, user);
+    if (
+      transaction &&
+      typeof (transaction as AggregateRegistrar).registerAggregate === 'function'
+    ) {
+      (transaction as AggregateRegistrar).registerAggregate(user);
+    }
   }
 }
 
 export class MockRefreshSessionRepository implements RefreshSessionRepository {
   public sessions = new Map<string, RefreshSession>();
 
-  public async findById(id: string): Promise<RefreshSession | null> {
+  public async findById(id: string, _transaction?: unknown): Promise<RefreshSession | null> {
     return this.sessions.get(id) || null;
   }
-  public async save(session: RefreshSession): Promise<void> {
+  public async save(
+    session: RefreshSession,
+    _expectedVersion: number,
+    transaction: unknown,
+  ): Promise<void> {
     this.sessions.set(session.id, session);
+    if (
+      transaction &&
+      typeof (transaction as AggregateRegistrar).registerAggregate === 'function'
+    ) {
+      (transaction as AggregateRegistrar).registerAggregate(session);
+    }
   }
-  public async revokeAllByUserId(userId: string): Promise<void> {
+  public async revokeAllByUserId(userId: string, _transaction?: unknown): Promise<void> {
     for (const session of this.sessions.values()) {
       if (session.getUserId() === userId) {
         session.revoke();
@@ -88,13 +112,23 @@ export class MockRefreshSessionRepository implements RefreshSessionRepository {
 export class MockRentalUnitRepository implements RentalUnitRepository {
   public units = new Map<string, RentalUnit>();
 
-  public async findById(id: string): Promise<RentalUnit | null> {
+  public async findById(id: string, _transaction?: unknown): Promise<RentalUnit | null> {
     return this.units.get(id) || null;
   }
-  public async save(unit: RentalUnit): Promise<void> {
+  public async save(
+    unit: RentalUnit,
+    _expectedVersion: number,
+    transaction: unknown,
+  ): Promise<void> {
     this.units.set(unit.id, unit);
+    if (
+      transaction &&
+      typeof (transaction as AggregateRegistrar).registerAggregate === 'function'
+    ) {
+      (transaction as AggregateRegistrar).registerAggregate(unit);
+    }
   }
-  public async findAllByOwnerId(ownerId: string): Promise<RentalUnit[]> {
+  public async findAllByOwnerId(ownerId: string, _transaction?: unknown): Promise<RentalUnit[]> {
     return Array.from(this.units.values()).filter((unit) => unit.getOwnerId() === ownerId);
   }
 }
@@ -102,35 +136,55 @@ export class MockRentalUnitRepository implements RentalUnitRepository {
 export class MockTenancyInvitationRepository implements TenancyInvitationRepository {
   public invitations = new Map<string, TenancyInvitation>();
 
-  public async findById(id: string): Promise<TenancyInvitation | null> {
+  public async findById(id: string, _transaction?: unknown): Promise<TenancyInvitation | null> {
     return this.invitations.get(id) || null;
   }
-  public async save(invitation: TenancyInvitation): Promise<void> {
+  public async save(
+    invitation: TenancyInvitation,
+    _expectedVersion: number,
+    transaction: unknown,
+  ): Promise<void> {
     this.invitations.set(invitation.id, invitation);
+    if (
+      transaction &&
+      typeof (transaction as AggregateRegistrar).registerAggregate === 'function'
+    ) {
+      (transaction as AggregateRegistrar).registerAggregate(invitation);
+    }
   }
 }
 
 export class MockTenancyRepository implements TenancyRepository {
   public tenancies = new Map<string, Tenancy>();
 
-  public async findById(id: string): Promise<Tenancy | null> {
+  public async findById(id: string, _transaction?: unknown): Promise<Tenancy | null> {
     return this.tenancies.get(id) || null;
   }
-  public async save(tenancy: Tenancy): Promise<void> {
+  public async save(
+    tenancy: Tenancy,
+    _expectedVersion: number,
+    transaction: unknown,
+  ): Promise<void> {
     this.tenancies.set(tenancy.id, tenancy);
+    if (
+      transaction &&
+      typeof (transaction as AggregateRegistrar).registerAggregate === 'function'
+    ) {
+      (transaction as AggregateRegistrar).registerAggregate(tenancy);
+    }
   }
   public async hasOverlappingTenancy(
     rentalUnitId: string,
     startDate: Date,
     endDate: Date,
     excludeTenancyId?: string,
+    _transaction?: unknown,
   ): Promise<boolean> {
     for (const tenancy of this.tenancies.values()) {
       if (excludeTenancyId && tenancy.id === excludeTenancyId) {
         continue;
       }
       if (tenancy.getRentalUnitId() === rentalUnitId) {
-        // Date overlap check: (start1 <= end2) && (end1 >= start2)
         const overlap =
           tenancy.getStartDate().getTime() <= endDate.getTime() &&
           tenancy.getEndDate().getTime() >= startDate.getTime();
@@ -146,11 +200,21 @@ export class MockTenancyRepository implements TenancyRepository {
 export class MockHandoverProtocolRepository implements HandoverProtocolRepository {
   public protocols = new Map<string, HandoverProtocol>();
 
-  public async findById(id: string): Promise<HandoverProtocol | null> {
+  public async findById(id: string, _transaction?: unknown): Promise<HandoverProtocol | null> {
     return this.protocols.get(id) || null;
   }
-  public async save(handover: HandoverProtocol): Promise<void> {
+  public async save(
+    handover: HandoverProtocol,
+    _expectedVersion: number,
+    transaction: unknown,
+  ): Promise<void> {
     this.protocols.set(handover.id, handover);
+    if (
+      transaction &&
+      typeof (transaction as AggregateRegistrar).registerAggregate === 'function'
+    ) {
+      (transaction as AggregateRegistrar).registerAggregate(handover);
+    }
   }
 }
 

@@ -55,10 +55,10 @@ describe('UserAccount Aggregate Root', () => {
       '2026-07-19T00:00:00Z',
     );
 
-    expect(user.getVersion()).toBe(0);
+    expect(user.getVersion()).toBe(1);
     user.block();
     expect(user.getStatus()).toBe(UserStatus.BLOCKED);
     expect(user.isBlocked()).toBe(true);
-    expect(user.getVersion()).toBe(1); // Managed by domain root upon mutation
+    expect(user.getVersion()).toBe(2); // Managed by domain root upon mutation
   });
 });

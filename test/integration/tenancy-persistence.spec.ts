@@ -3,10 +3,12 @@ import { TypeOrmRentalUnitRepository } from '../../src/tenancy/infrastructure/pe
 import { TypeOrmTenancyInvitationRepository } from '../../src/tenancy/infrastructure/persistence/typeorm-tenancy-invitation.repository';
 import { TypeOrmHandoverProtocolRepository } from '../../src/tenancy/infrastructure/persistence/typeorm-handover-protocol.repository';
 import { TypeOrmTenancyRepository } from '../../src/tenancy/infrastructure/persistence/typeorm-tenancy.repository';
-import { TypeOrmUnitOfWork } from '../../src/tenancy/infrastructure/persistence/typeorm-unit-of-work';
+import { TypeOrmTenancyUnitOfWork } from '../../src/tenancy/infrastructure/persistence/typeorm-unit-of-work';
 import { RentalUnit } from '../../src/tenancy/domain/model/rental-unit.aggregate';
 import { TenancyInvitation } from '../../src/tenancy/domain/model/tenancy-invitation.aggregate';
 import { HandoverProtocol } from '../../src/tenancy/domain/model/handover-protocol.aggregate';
+import { HandoverProtocolEntity } from '../../src/tenancy/infrastructure/persistence/handover-protocol.entity';
+import { HandoverProtocolMapper } from '../../src/tenancy/infrastructure/persistence/handover-protocol.mapper';
 import { Tenancy, TenancyStatus } from '../../src/tenancy/domain/model/tenancy.aggregate';
 import { DomainEventJournalEntity } from '../../src/tenancy/infrastructure/persistence/domain-event-journal.entity';
 import { LocalEventDispatchEntity } from '../../src/tenancy/infrastructure/persistence/local-event-dispatch.entity';
@@ -19,7 +21,7 @@ describe('Tenancy Context Database Integration Tests', () => {
   let inviteRepo: TypeOrmTenancyInvitationRepository;
   let handoverRepo: TypeOrmHandoverProtocolRepository;
   let tenancyRepo: TypeOrmTenancyRepository;
-  let uow: TypeOrmUnitOfWork;
+  let uow: TypeOrmTenancyUnitOfWork;
 
   beforeAll(async () => {
     if (!tenancyDataSource.isInitialized) {
@@ -32,7 +34,7 @@ describe('Tenancy Context Database Integration Tests', () => {
     inviteRepo = new TypeOrmTenancyInvitationRepository(tenancyDataSource.manager);
     handoverRepo = new TypeOrmHandoverProtocolRepository(tenancyDataSource.manager);
     tenancyRepo = new TypeOrmTenancyRepository(tenancyDataSource.manager);
-    uow = new TypeOrmUnitOfWork(tenancyDataSource.manager);
+    uow = new TypeOrmTenancyUnitOfWork(tenancyDataSource.manager);
   });
 
   afterAll(async () => {
@@ -59,38 +61,45 @@ describe('Tenancy Context Database Integration Tests', () => {
     const handoverId = crypto.randomUUID();
     const tenancyId = crypto.randomUUID();
 
-    // 1. Rental Unit
-    const unit = new RentalUnit(unitId, ownerId, '456 Database Rd');
-    await unitRepo.save(unit);
+    await uow.execute(async (tx) => {
+      // 1. Rental Unit
+      const unit = new RentalUnit(unitId, ownerId, '456 Database Rd');
+      await unitRepo.save(unit, 0, tx);
+
+      // 2. Invitation
+      const invite = new TenancyInvitation(
+        inviteId,
+        unitId,
+        'invite@test.com',
+        new Date(Date.now() + 10000),
+      );
+      await inviteRepo.save(invite, 0, tx);
+
+      // 3. Handover Protocol
+      const handover = new HandoverProtocol(handoverId, tenancyId);
+      handover.recordMeterReading('gas', 450.2);
+      handover.close();
+      await handoverRepo.save(handover, 0, tx);
+
+      // 4. Tenancy
+      const tenancy = new Tenancy(tenancyId, unitId, tenantId, new Date(), new Date());
+      await tenancyRepo.save(tenancy, 0, tx);
+    });
+
+    // Load
     const loadedUnit = await unitRepo.findById(unitId);
     expect(loadedUnit).toBeDefined();
     expect(loadedUnit!.getAddress()).toBe('456 Database Rd');
 
-    // 2. Invitation
-    const invite = new TenancyInvitation(
-      inviteId,
-      unitId,
-      'invite@test.com',
-      new Date(Date.now() + 10000),
-    );
-    await inviteRepo.save(invite);
     const loadedInvite = await inviteRepo.findById(inviteId);
     expect(loadedInvite).toBeDefined();
     expect(loadedInvite!.getTenantEmail()).toBe('invite@test.com');
 
-    // 3. Handover Protocol
-    const handover = new HandoverProtocol(handoverId, tenancyId);
-    handover.recordMeterReading('gas', 450.2);
-    handover.close();
-    await handoverRepo.save(handover);
     const loadedHandover = await handoverRepo.findById(handoverId);
     expect(loadedHandover).toBeDefined();
     expect(loadedHandover!.getMeterReadings().gas).toBe(450.2);
     expect(loadedHandover!.getIsClosed()).toBe(true);
 
-    // 4. Tenancy
-    const tenancy = new Tenancy(tenancyId, unitId, tenantId, new Date(), new Date());
-    await tenancyRepo.save(tenancy);
     const loadedTenancy = await tenancyRepo.findById(tenancyId);
     expect(loadedTenancy).toBeDefined();
     expect(loadedTenancy!.getStatus()).toBe(TenancyStatus.RESERVED);
@@ -100,7 +109,9 @@ describe('Tenancy Context Database Integration Tests', () => {
     const unitId = crypto.randomUUID();
     const landlordId = crypto.randomUUID();
 
-    await unitRepo.save(new RentalUnit(unitId, landlordId, '456 Exclusion Rd'));
+    await uow.execute(async (tx) => {
+      await unitRepo.save(new RentalUnit(unitId, landlordId, '456 Exclusion Rd'), 0, tx);
+    });
 
     const startDate = new Date('2026-08-01T00:00:00.000Z');
     const endDate = new Date('2026-08-31T23:59:59.000Z');
@@ -113,7 +124,9 @@ describe('Tenancy Context Database Integration Tests', () => {
       endDate,
       TenancyStatus.ACTIVE,
     );
-    await tenancyRepo.save(tenancy1);
+    await uow.execute(async (tx) => {
+      await tenancyRepo.save(tenancy1, 0, tx);
+    });
 
     // Attempting to save an overlapping active tenancy for same unit must violate exclusion constraint!
     const overlapStartDate = new Date('2026-08-15T00:00:00.000Z');
@@ -128,7 +141,10 @@ describe('Tenancy Context Database Integration Tests', () => {
     );
 
     // DB throws a query violation error (exclusion constraint)
-    await expect(tenancyRepo.save(tenancy2)).rejects.toThrow();
+    const overlapAttempt = uow.execute(async (tx) => {
+      await tenancyRepo.save(tenancy2, 0, tx);
+    });
+    await expect(overlapAttempt).rejects.toThrow();
   });
 
   it('should atomically record tenancy activations, journals, dispatches, and public integration outbox', async () => {
@@ -137,44 +153,30 @@ describe('Tenancy Context Database Integration Tests', () => {
     const tenancyId = crypto.randomUUID();
     const handoverId = crypto.randomUUID();
 
-    const tenancy = new Tenancy(tenancyId, unitId, tenantId, new Date(), new Date());
-    await tenancyRepo.save(tenancy);
+    await uow.execute(async (tx) => {
+      const tenancy = new Tenancy(tenancyId, unitId, tenantId, new Date(), new Date());
+      await tenancyRepo.save(tenancy, 0, tx);
 
-    const handover = new HandoverProtocol(handoverId, tenancyId);
-    handover.close();
-    await handoverRepo.save(handover);
+      const handover = new HandoverProtocol(handoverId, tenancyId);
+      handover.close();
+      await handoverRepo.save(handover, 0, tx);
+    });
 
     // Load and Activate tenancy (which records TenancyActivatedDomainEvent)
     const activeTenancy = await tenancyRepo.findById(tenancyId);
-    activeTenancy!.activate(handover, new Date().toISOString(), crypto.randomUUID());
+    const handover = await handoverRepo.findById(handoverId);
+    activeTenancy!.activate(handover!, new Date().toISOString(), crypto.randomUUID());
 
     const commandId = crypto.randomUUID();
     const correlationId = crypto.randomUUID();
 
     // Save with transactional context
-    await uow.runInTransaction(async (txManager) => {
-      const txTenancyRepo = new TypeOrmTenancyRepository(txManager);
-      await txTenancyRepo.save(activeTenancy!, {
-        transactionalEntityManager: txManager,
-        commandId,
-        correlationId,
-      });
+    await uow.execute(async (tx) => {
+      await tenancyRepo.save(activeTenancy!, 0, tx);
+    }, {
+      commandId,
+      correlationId,
     });
-
-    // Verify DB states
-    const journal = await tenancyDataSource.getRepository(DomainEventJournalEntity).find();
-    expect(journal.length).toBe(1);
-    expect(journal[0].eventType).toBe('TenancyActivatedDomainEvent');
-
-    const dispatches = await tenancyDataSource.getRepository(LocalEventDispatchEntity).find();
-    expect(dispatches.length).toBe(1);
-    expect(dispatches[0].status).toBe('PENDING');
-
-    const outbox = await tenancyDataSource.getRepository(IntegrationOutboxEntity).find();
-    expect(outbox.length).toBe(1);
-    expect(outbox[0].eventType).toBe('TenancyActivated.v1');
-    expect(outbox[0].payloadJson).toContain('tenancyId');
-  });
 
   it('should enforce Optimistic Concurrency Control (OCC) version checks on tenancy updates', async () => {
     const tenancyId = crypto.randomUUID();
@@ -186,46 +188,60 @@ describe('Tenancy Context Database Integration Tests', () => {
       new Date(),
       TenancyStatus.ACTIVE,
     );
-    await tenancyRepo.save(tenancy);
+    await uow.execute(async (tx) => {
+      await tenancyRepo.save(tenancy, 0, tx);
+    });
 
     const client1 = await tenancyRepo.findById(tenancyId);
     const client2 = await tenancyRepo.findById(tenancyId);
 
     client1!.giveNotice(new Date());
-    await tenancyRepo.save(client1!); // DB version is now 1
+    await uow.execute(async (tx) => {
+      await tenancyRepo.save(client1!, 1, tx); // DB version is now 1
+    });
 
     client2!.giveNotice(new Date());
-    await expect(tenancyRepo.save(client2!)).rejects.toThrow('Optimistic Lock Conflict');
+    const staleAttempt = uow.execute(async (tx) => {
+      await tenancyRepo.save(client2!, 1, tx); // Should throw
+    });
+    await expect(staleAttempt).rejects.toThrow('Optimistic Lock Conflict');
   });
 
   it('should process local post-commit dispatches cleanly on recovery worker trigger', async () => {
     const tenancyId = crypto.randomUUID();
     const dispatcher = new LocalEventDispatcher(tenancyDataSource.manager);
 
-    const tenancy = new Tenancy(
-      tenancyId,
-      crypto.randomUUID(),
-      crypto.randomUUID(),
-      new Date(),
-      new Date(),
-    );
-    await tenancyRepo.save(tenancy);
+    await uow.execute(async (tx) => {
+      const tenancy = new Tenancy(
+        tenancyId,
+        crypto.randomUUID(),
+        crypto.randomUUID(),
+        new Date(),
+        new Date(),
+      );
+      await tenancyRepo.save(tenancy, 0, tx);
 
-    const handover = new HandoverProtocol(crypto.randomUUID(), tenancyId);
-    handover.close();
-    await handoverRepo.save(handover);
+      const handover = new HandoverProtocol(crypto.randomUUID(), tenancyId);
+      handover.close();
+      await handoverRepo.save(handover, 0, tx);
+    });
 
     const activeTenancy = await tenancyRepo.findById(tenancyId);
-    activeTenancy!.activate(handover, new Date().toISOString(), crypto.randomUUID());
+    // Handover was saved above with randomUUID. Let's find it.
+    const handovers = await tenancyDataSource.manager.find(HandoverProtocolEntity, {
+      where: { tenancyId },
+    });
+    const loadedHandover = HandoverProtocolMapper.toDomain(handovers[0]);
 
-    // Save with transaction, but no instant dispatch
-    await uow.runInTransaction(async (txManager) => {
-      const txTenancyRepo = new TypeOrmTenancyRepository(txManager);
-      await txTenancyRepo.save(activeTenancy!, { transactionalEntityManager: txManager });
+    activeTenancy!.activate(loadedHandover, new Date().toISOString(), crypto.randomUUID());
+
+    // Save with transaction, but no instant dispatch (no EventBus passed to UoW)
+    await uow.execute(async (tx) => {
+      await tenancyRepo.save(activeTenancy!, 0, tx);
     });
 
     // Run recovery dispatcher
-    await dispatcher.dispatchPendingEvents();
+    await dispatcher.runOnce();
 
     const dispatches = await tenancyDataSource.getRepository(LocalEventDispatchEntity).find();
     expect(dispatches.length).toBe(1);

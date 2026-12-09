@@ -1,5 +1,5 @@
 import { Module, Provider } from '@nestjs/common';
-import { CqrsModule } from '@nestjs/cqrs';
+import { CqrsModule, EventBus } from '@nestjs/cqrs';
 import { TypeOrmModule, getEntityManagerToken } from '@nestjs/typeorm';
 import { EntityManager } from 'typeorm';
 
@@ -19,7 +19,7 @@ import { RENTAL_UNIT_REPOSITORY_TOKEN } from '../application/ports/rental-unit.r
 import { TENANCY_INVITATION_REPOSITORY_TOKEN } from '../application/ports/tenancy-invitation.repository';
 import { HANDOVER_PROTOCOL_REPOSITORY_TOKEN } from '../application/ports/handover-protocol.repository';
 import { TENANCY_REPOSITORY_TOKEN } from '../application/ports/tenancy.repository';
-import { UNIT_OF_WORK_TOKEN } from '../../shared/application/ports/unit-of-work.interface';
+import { TENANCY_UNIT_OF_WORK_TOKEN } from '../application/ports/tenancy-unit-of-work.port';
 import { RENTAL_UNIT_READINESS_PORT_TOKEN } from '../application/ports/rental-unit-readiness.port';
 
 // Repository Implementations
@@ -27,7 +27,7 @@ import { TypeOrmRentalUnitRepository } from '../infrastructure/persistence/typeo
 import { TypeOrmTenancyInvitationRepository } from '../infrastructure/persistence/typeorm-tenancy-invitation.repository';
 import { TypeOrmHandoverProtocolRepository } from '../infrastructure/persistence/typeorm-handover-protocol.repository';
 import { TypeOrmTenancyRepository } from '../infrastructure/persistence/typeorm-tenancy.repository';
-import { TypeOrmUnitOfWork } from '../infrastructure/persistence/typeorm-unit-of-work';
+import { TypeOrmTenancyUnitOfWork } from '../infrastructure/persistence/typeorm-unit-of-work';
 import { TypeOrmRentalUnitReadinessAdapter } from '../infrastructure/persistence/typeorm-rental-unit-readiness.adapter';
 
 // Shared
@@ -59,50 +59,67 @@ import { GetTenancyNestHandler } from '../interfaces/cqrs/queries/get-tenancy.ha
 import { ListLandlordRentalUnitsNestHandler } from '../interfaces/cqrs/queries/list-units.handler';
 import { TenancyController } from '../interfaces/http/tenancy.controller';
 
+// Dispatchers
+import { LocalEventDispatcher } from '../infrastructure/messaging/local-event-dispatcher';
+
 const UseCaseProviders: Provider[] = [
   {
     provide: RegisterRentalUnitUseCase,
-    useFactory: (repo) => new RegisterRentalUnitUseCase(repo),
-    inject: [RENTAL_UNIT_REPOSITORY_TOKEN],
+    useFactory: (repo, uow) => new RegisterRentalUnitUseCase(repo, uow),
+    inject: [RENTAL_UNIT_REPOSITORY_TOKEN, TENANCY_UNIT_OF_WORK_TOKEN],
   },
   {
     provide: InviteTenantUseCase,
-    useFactory: (invRepo, unitRepo) => new InviteTenantUseCase(invRepo, unitRepo),
-    inject: [TENANCY_INVITATION_REPOSITORY_TOKEN, RENTAL_UNIT_REPOSITORY_TOKEN],
+    useFactory: (invRepo, unitRepo, uow) => new InviteTenantUseCase(invRepo, unitRepo, uow),
+    inject: [
+      TENANCY_INVITATION_REPOSITORY_TOKEN,
+      RENTAL_UNIT_REPOSITORY_TOKEN,
+      TENANCY_UNIT_OF_WORK_TOKEN,
+    ],
   },
   {
     provide: AcceptInvitationUseCase,
-    useFactory: (invRepo, tenancyRepo, clock) =>
-      new AcceptInvitationUseCase(invRepo, tenancyRepo, clock),
-    inject: [TENANCY_INVITATION_REPOSITORY_TOKEN, TENANCY_REPOSITORY_TOKEN, SystemClock],
+    useFactory: (invRepo, tenancyRepo, clock, uow) =>
+      new AcceptInvitationUseCase(invRepo, tenancyRepo, clock, uow),
+    inject: [
+      TENANCY_INVITATION_REPOSITORY_TOKEN,
+      TENANCY_REPOSITORY_TOKEN,
+      SystemClock,
+      TENANCY_UNIT_OF_WORK_TOKEN,
+    ],
   },
   {
     provide: ConfirmHandoverUseCase,
-    useFactory: (handoverRepo, tenancyRepo) =>
-      new ConfirmHandoverUseCase(handoverRepo, tenancyRepo),
-    inject: [HANDOVER_PROTOCOL_REPOSITORY_TOKEN, TENANCY_REPOSITORY_TOKEN],
+    useFactory: (handoverRepo, tenancyRepo, uow) =>
+      new ConfirmHandoverUseCase(handoverRepo, tenancyRepo, uow),
+    inject: [
+      HANDOVER_PROTOCOL_REPOSITORY_TOKEN,
+      TENANCY_REPOSITORY_TOKEN,
+      TENANCY_UNIT_OF_WORK_TOKEN,
+    ],
   },
   {
     provide: ActivateTenancyUseCase,
-    useFactory: (tenancyRepo, handoverRepo, readinessPort, idGen, clock) =>
-      new ActivateTenancyUseCase(tenancyRepo, handoverRepo, readinessPort, idGen, clock),
+    useFactory: (tenancyRepo, handoverRepo, readinessPort, idGen, clock, uow) =>
+      new ActivateTenancyUseCase(tenancyRepo, handoverRepo, readinessPort, idGen, clock, uow),
     inject: [
       TENANCY_REPOSITORY_TOKEN,
       HANDOVER_PROTOCOL_REPOSITORY_TOKEN,
       RENTAL_UNIT_READINESS_PORT_TOKEN,
       ID_GENERATOR_TOKEN,
       SystemClock,
+      TENANCY_UNIT_OF_WORK_TOKEN,
     ],
   },
   {
     provide: GiveNoticeUseCase,
-    useFactory: (repo) => new GiveNoticeUseCase(repo),
-    inject: [TENANCY_REPOSITORY_TOKEN],
+    useFactory: (repo, uow) => new GiveNoticeUseCase(repo, uow),
+    inject: [TENANCY_REPOSITORY_TOKEN, TENANCY_UNIT_OF_WORK_TOKEN],
   },
   {
     provide: EndTenancyUseCase,
-    useFactory: (repo) => new EndTenancyUseCase(repo),
-    inject: [TENANCY_REPOSITORY_TOKEN],
+    useFactory: (repo, uow) => new EndTenancyUseCase(repo, uow),
+    inject: [TENANCY_REPOSITORY_TOKEN, TENANCY_UNIT_OF_WORK_TOKEN],
   },
   {
     provide: GetTenancyUseCase,
@@ -138,9 +155,10 @@ const RepositoryProviders: Provider[] = [
     inject: [getEntityManagerToken('tenancy')],
   },
   {
-    provide: UNIT_OF_WORK_TOKEN,
-    useFactory: (em: EntityManager) => new TypeOrmUnitOfWork(em),
-    inject: [getEntityManagerToken('tenancy')],
+    provide: TENANCY_UNIT_OF_WORK_TOKEN,
+    useFactory: (em: EntityManager, eventBus: EventBus) =>
+      new TypeOrmTenancyUnitOfWork(em, eventBus),
+    inject: [getEntityManagerToken('tenancy'), EventBus],
   },
   {
     provide: RENTAL_UNIT_READINESS_PORT_TOKEN,
@@ -185,10 +203,21 @@ const CQRSHandlers = [
         IntegrationOutboxEntity,
         InboxEntity,
       ],
-      'tenancy', // bound to Named Connection 'tenancy'
+      'tenancy',
     ),
   ],
   controllers: [TenancyController],
-  providers: [...UseCaseProviders, ...RepositoryProviders, ...SharedProviders, ...CQRSHandlers],
+  providers: [
+    ...UseCaseProviders,
+    ...RepositoryProviders,
+    ...SharedProviders,
+    ...CQRSHandlers,
+    {
+      provide: LocalEventDispatcher,
+      useFactory: (em: EntityManager, eventBus: EventBus) => new LocalEventDispatcher(em, eventBus),
+      inject: [getEntityManagerToken('tenancy'), EventBus],
+    },
+  ],
+  exports: [LocalEventDispatcher],
 })
 export class TenancyModule {}

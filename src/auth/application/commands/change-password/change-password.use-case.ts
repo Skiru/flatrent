@@ -11,6 +11,7 @@ import {
 } from './change-password.command';
 import { Clock } from '../../../../shared/domain/clock.interface';
 import { IdGenerator } from '../../../../shared/application/ports/id-generator.interface';
+import { AuthUnitOfWork } from '../../ports/auth-unit-of-work.port';
 
 export class ChangePasswordUseCase {
   constructor(
@@ -18,32 +19,37 @@ export class ChangePasswordUseCase {
     private readonly passwordHasher: PasswordHasher,
     private readonly idGenerator: IdGenerator,
     private readonly clock: Clock,
+    private readonly unitOfWork: AuthUnitOfWork,
   ) {}
 
   public async execute(command: ChangePasswordCommand): Promise<void> {
-    const user = await this.userRepository.findById(command.userId);
-    if (!user) {
-      throw new UserNotFoundError();
-    }
+    await this.unitOfWork.execute(async (tx) => {
+      const user = await this.userRepository.findById(command.userId, tx);
+      if (!user) {
+        throw new UserNotFoundError();
+      }
 
-    const oldPasswordMatches = await this.passwordHasher.compare(
-      command.oldPassword,
-      user.getPasswordHash(),
-    );
-    if (!oldPasswordMatches) {
-      throw new OldPasswordInvalidError();
-    }
+      const expectedVersion = user.getVersion();
 
-    if (!PasswordPolicy.isSatisfiedBy(command.newPassword)) {
-      throw new PasswordDoesNotMeetPolicyError();
-    }
+      const oldPasswordMatches = await this.passwordHasher.compare(
+        command.oldPassword,
+        user.getPasswordHash(),
+      );
+      if (!oldPasswordMatches) {
+        throw new OldPasswordInvalidError();
+      }
 
-    const newHash = await this.passwordHasher.hash(command.newPassword);
-    const eventId = this.idGenerator.generate();
-    const occurredAt = this.clock.nowIso();
+      if (!PasswordPolicy.isSatisfiedBy(command.newPassword)) {
+        throw new PasswordDoesNotMeetPolicyError();
+      }
 
-    user.changePassword(newHash, occurredAt, eventId);
+      const newHash = await this.passwordHasher.hash(command.newPassword);
+      const eventId = this.idGenerator.generate();
+      const occurredAt = this.clock.nowIso();
 
-    await this.userRepository.save(user);
+      user.changePassword(newHash, occurredAt, eventId);
+
+      await this.userRepository.save(user, expectedVersion, tx);
+    });
   }
 }

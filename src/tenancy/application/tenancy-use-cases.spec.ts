@@ -23,6 +23,11 @@ import {
 } from '../domain/model/tenancy.aggregate';
 import { HandoverProtocol } from '../domain/model/handover-protocol.aggregate';
 import {
+  TenancyUnitOfWork,
+  TenancyTransaction,
+  CommittedUnitOfWorkResult,
+} from './ports/tenancy-unit-of-work.port';
+import {
   MockRentalUnitRepository,
   MockTenancyInvitationRepository,
   MockTenancyRepository,
@@ -31,6 +36,49 @@ import {
   MockClock,
   MockIdGenerator,
 } from '../../shared/application/test-utils';
+
+class FakeTenancyTransaction implements TenancyTransaction {
+  readonly module = 'tenancy';
+  readonly opaqueId = 'fake-opaque-id';
+  readonly commandId = 'fake-command-id';
+  readonly correlationId = 'fake-correlation-id';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly registeredAggregates: any[] = [];
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  registerAggregate(aggregate: any): void {
+    if (!this.registeredAggregates.includes(aggregate)) {
+      this.registeredAggregates.push(aggregate);
+    }
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  getRegisteredAggregates(): any[] {
+    return this.registeredAggregates;
+  }
+}
+
+class FakeTenancyUnitOfWork implements TenancyUnitOfWork {
+  async execute<T>(
+    work: (transaction: TenancyTransaction) => Promise<T>,
+  ): Promise<CommittedUnitOfWorkResult<T>> {
+    const tx = new FakeTenancyTransaction();
+    const result = await work(tx);
+    const registeredAggregates = tx.getRegisteredAggregates();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const committedEvents: any[] = [];
+    for (const agg of registeredAggregates) {
+      committedEvents.push(...agg.peekPendingDomainEvents());
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const eventIds = agg.peekPendingDomainEvents().map((e: any) => e.eventId);
+      agg.acknowledgeCommittedDomainEvents(eventIds);
+    }
+    return {
+      result,
+      committedEvents,
+    };
+  }
+}
 
 describe('Tenancy Context Application Use Cases', () => {
   let unitRepo: MockRentalUnitRepository;
@@ -60,19 +108,21 @@ describe('Tenancy Context Application Use Cases', () => {
     clock = new MockClock();
     idGen = new MockIdGenerator();
 
-    registerUnitUseCase = new RegisterRentalUnitUseCase(unitRepo);
-    inviteTenantUseCase = new InviteTenantUseCase(inviteRepo, unitRepo);
-    acceptInviteUseCase = new AcceptInvitationUseCase(inviteRepo, tenancyRepo, clock);
-    confirmHandoverUseCase = new ConfirmHandoverUseCase(handoverRepo, tenancyRepo);
+    const uow = new FakeTenancyUnitOfWork();
+    registerUnitUseCase = new RegisterRentalUnitUseCase(unitRepo, uow);
+    inviteTenantUseCase = new InviteTenantUseCase(inviteRepo, unitRepo, uow);
+    acceptInviteUseCase = new AcceptInvitationUseCase(inviteRepo, tenancyRepo, clock, uow);
+    confirmHandoverUseCase = new ConfirmHandoverUseCase(handoverRepo, tenancyRepo, uow);
     activateTenancyUseCase = new ActivateTenancyUseCase(
       tenancyRepo,
       handoverRepo,
       readinessPort,
       idGen,
       clock,
+      uow,
     );
-    giveNoticeUseCase = new GiveNoticeUseCase(tenancyRepo);
-    endTenancyUseCase = new EndTenancyUseCase(tenancyRepo);
+    giveNoticeUseCase = new GiveNoticeUseCase(tenancyRepo, uow);
+    endTenancyUseCase = new EndTenancyUseCase(tenancyRepo, uow);
     getTenancyUseCase = new GetTenancyUseCase(tenancyRepo);
     listUnitsUseCase = new ListLandlordRentalUnitsUseCase(unitRepo);
   });
@@ -195,10 +245,14 @@ describe('Tenancy Context Application Use Cases', () => {
         new Date(),
         TenancyStatus.RESERVED,
       ),
+      0,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      undefined as any,
     );
     const handover = new HandoverProtocol(handoverId, tenancyId);
     handover.close();
-    await handoverRepo.save(handover);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await handoverRepo.save(handover, 0, undefined as any);
 
     // Mark unit not ready (active blocking maintenance)
     readinessPort.isReady = false;
@@ -224,10 +278,14 @@ describe('Tenancy Context Application Use Cases', () => {
         new Date(),
         TenancyStatus.RESERVED,
       ),
+      0,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      undefined as any,
     );
     const handover = new HandoverProtocol(handoverId, tenancyId);
     handover.close();
-    await handoverRepo.save(handover);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await handoverRepo.save(handover, 0, undefined as any);
 
     // Simulate gap detected (stale projection)
     readinessPort.hasGap = true;

@@ -7,6 +7,7 @@ import { PasswordHasher } from '../../ports/password-hasher.interface';
 import { LoginCommand, LoginResult, InvalidCredentialsError } from './login.command';
 import { Clock } from '../../../../shared/domain/clock.interface';
 import { IdGenerator } from '../../../../shared/application/ports/id-generator.interface';
+import { AuthUnitOfWork } from '../../ports/auth-unit-of-work.port';
 
 export class LoginUseCase {
   constructor(
@@ -15,41 +16,46 @@ export class LoginUseCase {
     private readonly passwordHasher: PasswordHasher,
     private readonly idGenerator: IdGenerator,
     private readonly clock: Clock,
+    private readonly unitOfWork: AuthUnitOfWork,
   ) {}
 
   public async execute(command: LoginCommand): Promise<LoginResult> {
     const email = Email.create(command.email);
-    const user = await this.userRepository.findByEmail(email);
-    if (!user) {
-      throw new InvalidCredentialsError();
-    }
 
-    if (user.isBlocked()) {
-      throw new UserAccountBlockedError();
-    }
+    const uowResult = await this.unitOfWork.execute(async (tx) => {
+      const user = await this.userRepository.findByEmail(email, tx);
+      if (!user) {
+        throw new InvalidCredentialsError();
+      }
 
-    const passwordMatches = await this.passwordHasher.compare(
-      command.rawPassword,
-      user.getPasswordHash(),
-    );
-    if (!passwordMatches) {
-      throw new InvalidCredentialsError();
-    }
+      if (user.isBlocked()) {
+        throw new UserAccountBlockedError();
+      }
 
-    const sessionId = this.idGenerator.generate();
-    const refreshToken = this.idGenerator.generate(); // Secure random string
-    // In our implementation, we'll hash the refresh token using SHA-256 for DB storage
-    const tokenHash = await this.passwordHasher.hash(refreshToken);
-    const expiresAt = new Date(this.clock.now().getTime() + 86400000 * 30); // 30 days
+      const passwordMatches = await this.passwordHasher.compare(
+        command.rawPassword,
+        user.getPasswordHash(),
+      );
+      if (!passwordMatches) {
+        throw new InvalidCredentialsError();
+      }
 
-    const session = new RefreshSession(sessionId, user.id, tokenHash, expiresAt);
-    await this.sessionRepository.save(session);
+      const sessionId = this.idGenerator.generate();
+      const refreshToken = this.idGenerator.generate();
+      const tokenHash = await this.passwordHasher.hash(refreshToken);
+      const expiresAt = new Date(this.clock.now().getTime() + 86400000 * 30); // 30 days
 
-    return {
-      userId: user.id,
-      role: user.getRole(),
-      sessionId,
-      refreshToken,
-    };
+      const session = new RefreshSession(sessionId, user.id, tokenHash, expiresAt);
+      await this.sessionRepository.save(session, 0, tx);
+
+      return {
+        userId: user.id,
+        role: user.getRole(),
+        sessionId,
+        refreshToken,
+      };
+    });
+
+    return uowResult.result;
   }
 }

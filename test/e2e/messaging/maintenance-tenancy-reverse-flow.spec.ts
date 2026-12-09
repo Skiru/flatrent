@@ -16,6 +16,7 @@ import { MaintenanceEventsConsumer } from '../../../src/tenancy/interfaces/sqs/m
 import { ActivateTenancyUseCase } from '../../../src/tenancy/application/commands/activate-tenancy/activate-tenancy.use-case';
 import { ActivateTenancyCommand } from '../../../src/tenancy/application/commands/activate-tenancy/activate-tenancy.command';
 import { TypeOrmRentalUnitReadinessAdapter } from '../../../src/tenancy/infrastructure/persistence/typeorm-rental-unit-readiness.adapter';
+import { TypeOrmTenancyUnitOfWork } from '../../../src/tenancy/infrastructure/persistence/typeorm-unit-of-work';
 import { RentalUnitReadinessProjectionEntity } from '../../../src/tenancy/infrastructure/persistence/rental-unit-readiness-projection.entity';
 import {
   RentalUnitNotReadyError,
@@ -64,6 +65,7 @@ describe('Asynchronous Maintenance-to-Tenancy Reverse Integration Flow', () => {
   let unitRepo: TypeOrmRentalUnitRepository;
   let handoverRepo: TypeOrmHandoverProtocolRepository;
   let tenancyRepo: TypeOrmTenancyRepository;
+  let uow: TypeOrmTenancyUnitOfWork;
 
   let ddbRequestRepo: DynamoDBMaintenanceRepository;
   let ddbOutboxRelay: DynamoDBOutboxRelayService;
@@ -91,6 +93,7 @@ describe('Asynchronous Maintenance-to-Tenancy Reverse Integration Flow', () => {
     unitRepo = new TypeOrmRentalUnitRepository(tenancyDataSource.manager);
     handoverRepo = new TypeOrmHandoverProtocolRepository(tenancyDataSource.manager);
     tenancyRepo = new TypeOrmTenancyRepository(tenancyDataSource.manager);
+    uow = new TypeOrmTenancyUnitOfWork(tenancyDataSource.manager);
 
     ddbRequestRepo = new DynamoDBMaintenanceRepository(ddbClient, DYNAMODB_MAINTENANCE_TABLE);
     ddbOutboxRelay = new DynamoDBOutboxRelayService(
@@ -112,6 +115,7 @@ describe('Asynchronous Maintenance-to-Tenancy Reverse Integration Flow', () => {
       readinessAdapter,
       new UuidGenerator(),
       new MockClock(),
+      uow,
     );
   });
 
@@ -150,20 +154,22 @@ describe('Asynchronous Maintenance-to-Tenancy Reverse Integration Flow', () => {
     const handoverId = crypto.randomUUID();
 
     // 1. Setup Unit and reserved tenancy
-    await unitRepo.save(new RentalUnit(unitId, ownerId, '123 Reverse Rd'));
-    const tenancy = new Tenancy(
-      tenancyId,
-      unitId,
-      tenantId,
-      new Date(),
-      new Date(),
-      TenancyStatus.RESERVED,
-    );
-    await tenancyRepo.save(tenancy);
+    await uow.execute(async (tx) => {
+      await unitRepo.save(new RentalUnit(unitId, ownerId, '123 Reverse Rd'), 0, tx);
+      const tenancy = new Tenancy(
+        tenancyId,
+        unitId,
+        tenantId,
+        new Date(),
+        new Date(),
+        TenancyStatus.RESERVED,
+      );
+      await tenancyRepo.save(tenancy, 0, tx);
 
-    const handover = new HandoverProtocol(handoverId, tenancyId);
-    handover.close();
-    await handoverRepo.save(handover);
+      const handover = new HandoverProtocol(handoverId, tenancyId);
+      handover.close();
+      await handoverRepo.save(handover, 0, tx);
+    });
 
     // 2. Open a blocking repair request in Maintenance Context (Emergency triggers outbox)
     const requestId = crypto.randomUUID();

@@ -1,12 +1,19 @@
 import { EntityManager } from 'typeorm';
+import { createHash } from 'crypto';
 import { DomainEvent } from '../../../shared/domain/domain-event.interface';
 import { DomainEventJournalEntity } from './domain-event-journal.entity';
 import { LocalEventDispatchEntity } from './local-event-dispatch.entity';
+import { DomainReactionDeliveryEntity } from './domain-reaction-delivery.entity';
 import { IntegrationOutboxEntity } from './integration-outbox.entity';
 import { TenancyActivatedPayload } from '../../domain/events/tenancy-activated.event';
+import { TENANCY_RELIABLE_REACTIONS_CATALOG } from './reliable-reactions-catalog';
 
 interface RichDomainEvent extends DomainEvent {
   readonly actorId?: string;
+}
+
+export function computeSha256(data: string): string {
+  return createHash('sha256').update(data).digest('hex');
 }
 
 export class EventPersistenceHelper {
@@ -23,6 +30,7 @@ export class EventPersistenceHelper {
 
     const journalRepo = manager.getRepository(DomainEventJournalEntity);
     const dispatchRepo = manager.getRepository(LocalEventDispatchEntity);
+    const deliveryRepo = manager.getRepository(DomainReactionDeliveryEntity);
     const outboxRepo = manager.getRepository(IntegrationOutboxEntity);
 
     for (let index = 0; index < events.length; index++) {
@@ -45,6 +53,7 @@ export class EventPersistenceHelper {
       journalEntry.correlationId = correlationId;
       journalEntry.causationId = causationId || null;
       journalEntry.payloadJson = JSON.stringify(event.payload);
+      journalEntry.payloadHash = computeSha256(journalEntry.payloadJson);
 
       await journalRepo.save(journalEntry);
 
@@ -55,11 +64,32 @@ export class EventPersistenceHelper {
       dispatchRow.attemptCount = 0;
       dispatchRow.availableAt = occurredDate;
       dispatchRow.dispatchedAt = null;
+      dispatchRow.leaseOwner = null;
+      dispatchRow.leaseUntil = null;
       dispatchRow.lastError = null;
 
       await dispatchRepo.save(dispatchRow);
 
-      // 3. Persist Integration Outbox Messages
+      // 3. Persist Targeted Reliable Reaction Deliveries
+      const eventKey = `${event.eventType}.v${event.eventVersion}`;
+      const reactions = TENANCY_RELIABLE_REACTIONS_CATALOG[eventKey] || [];
+      for (const rx of reactions) {
+        const deliveryRow = new DomainReactionDeliveryEntity();
+        deliveryRow.eventId = event.eventId;
+        deliveryRow.reactionId = rx.reactionId;
+        deliveryRow.reactionVersion = rx.version;
+        deliveryRow.status = 'PENDING';
+        deliveryRow.attemptCount = 0;
+        deliveryRow.availableAt = occurredDate;
+        deliveryRow.processedAt = null;
+        deliveryRow.leaseOwner = null;
+        deliveryRow.leaseUntil = null;
+        deliveryRow.lastError = null;
+
+        await deliveryRepo.save(deliveryRow);
+      }
+
+      // 4. Persist Integration Outbox Messages
       // Map TenancyActivatedDomainEvent to TenancyActivated.v1 public integration event
       if (event.eventType === 'TenancyActivatedDomainEvent') {
         const payload = event.payload as TenancyActivatedPayload;

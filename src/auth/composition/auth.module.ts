@@ -1,5 +1,5 @@
 import { Module, Provider } from '@nestjs/common';
-import { CqrsModule } from '@nestjs/cqrs';
+import { CqrsModule, EventBus } from '@nestjs/cqrs';
 import { TypeOrmModule, getEntityManagerToken } from '@nestjs/typeorm';
 import { PassportModule } from '@nestjs/passport';
 import { EntityManager } from 'typeorm';
@@ -17,8 +17,8 @@ import { USER_ACCOUNT_REPOSITORY_TOKEN } from '../application/ports/user-account
 import { REFRESH_SESSION_REPOSITORY_TOKEN } from '../application/ports/refresh-session.repository';
 import { TypeOrmUserAccountRepository } from '../infrastructure/persistence/typeorm-user-account.repository';
 import { TypeOrmRefreshSessionRepository } from '../infrastructure/persistence/typeorm-refresh-session.repository';
-import { UNIT_OF_WORK_TOKEN } from '../../shared/application/ports/unit-of-work.interface';
-import { TypeOrmUnitOfWork } from '../infrastructure/persistence/typeorm-unit-of-work';
+import { AUTH_UNIT_OF_WORK_TOKEN } from '../application/ports/auth-unit-of-work.port';
+import { TypeOrmAuthUnitOfWork } from '../infrastructure/persistence/typeorm-unit-of-work';
 
 // Security Ports
 import { PASSWORD_HASHER_TOKEN } from '../application/ports/password-hasher.interface';
@@ -56,57 +56,84 @@ import { AuthModuleApiFacade } from '../interfaces/module-api/auth-module-api.fa
 import { AuthController } from '../interfaces/http/auth.controller';
 import { JwtStrategy } from '../interfaces/http/strategies/jwt.strategy';
 
+// Reactions & Dispatchers
+import { AuditSecurityAlertReaction } from '../infrastructure/messaging/audit-security-alert.reaction';
+import { LocalEventDispatcher } from '../infrastructure/messaging/local-event-dispatcher';
+import { DurableReactionWorker } from '../infrastructure/messaging/durable-reaction-worker';
+import { ProcessDomainReactionUseCase } from '../infrastructure/messaging/process-reaction.use-case';
+import { ProcessDomainReactionNestHandler } from '../infrastructure/messaging/process-reaction.handler';
+
 const UseCaseProviders: Provider[] = [
   {
     provide: RegisterUserUseCase,
-    useFactory: (userRepo, hasher, idGen, clock) =>
-      new RegisterUserUseCase(userRepo, hasher, idGen, clock),
-    inject: [USER_ACCOUNT_REPOSITORY_TOKEN, PASSWORD_HASHER_TOKEN, ID_GENERATOR_TOKEN, SystemClock],
+    useFactory: (userRepo, hasher, idGen, clock, uow) =>
+      new RegisterUserUseCase(userRepo, hasher, idGen, clock, uow),
+    inject: [
+      USER_ACCOUNT_REPOSITORY_TOKEN,
+      PASSWORD_HASHER_TOKEN,
+      ID_GENERATOR_TOKEN,
+      SystemClock,
+      AUTH_UNIT_OF_WORK_TOKEN,
+    ],
   },
   {
     provide: LoginUseCase,
-    useFactory: (userRepo, sessionRepo, hasher, idGen, clock) =>
-      new LoginUseCase(userRepo, sessionRepo, hasher, idGen, clock),
+    useFactory: (userRepo, sessionRepo, hasher, idGen, clock, uow) =>
+      new LoginUseCase(userRepo, sessionRepo, hasher, idGen, clock, uow),
     inject: [
       USER_ACCOUNT_REPOSITORY_TOKEN,
       REFRESH_SESSION_REPOSITORY_TOKEN,
       PASSWORD_HASHER_TOKEN,
       ID_GENERATOR_TOKEN,
       SystemClock,
+      AUTH_UNIT_OF_WORK_TOKEN,
     ],
   },
   {
     provide: RefreshTokenUseCase,
-    useFactory: (sessionRepo, userRepo, hasher, idGen, clock) =>
-      new RefreshTokenUseCase(sessionRepo, userRepo, hasher, idGen, clock),
+    useFactory: (sessionRepo, userRepo, hasher, idGen, clock, uow) =>
+      new RefreshTokenUseCase(sessionRepo, userRepo, hasher, idGen, clock, uow),
     inject: [
       REFRESH_SESSION_REPOSITORY_TOKEN,
       USER_ACCOUNT_REPOSITORY_TOKEN,
       PASSWORD_HASHER_TOKEN,
       ID_GENERATOR_TOKEN,
       SystemClock,
+      AUTH_UNIT_OF_WORK_TOKEN,
     ],
   },
   {
     provide: LogoutUseCase,
-    useFactory: (sessionRepo) => new LogoutUseCase(sessionRepo),
-    inject: [REFRESH_SESSION_REPOSITORY_TOKEN],
+    useFactory: (sessionRepo, uow) => new LogoutUseCase(sessionRepo, uow),
+    inject: [REFRESH_SESSION_REPOSITORY_TOKEN, AUTH_UNIT_OF_WORK_TOKEN],
   },
   {
     provide: ChangePasswordUseCase,
-    useFactory: (userRepo, hasher, idGen, clock) =>
-      new ChangePasswordUseCase(userRepo, hasher, idGen, clock),
-    inject: [USER_ACCOUNT_REPOSITORY_TOKEN, PASSWORD_HASHER_TOKEN, ID_GENERATOR_TOKEN, SystemClock],
+    useFactory: (userRepo, hasher, idGen, clock, uow) =>
+      new ChangePasswordUseCase(userRepo, hasher, idGen, clock, uow),
+    inject: [
+      USER_ACCOUNT_REPOSITORY_TOKEN,
+      PASSWORD_HASHER_TOKEN,
+      ID_GENERATOR_TOKEN,
+      SystemClock,
+      AUTH_UNIT_OF_WORK_TOKEN,
+    ],
   },
   {
     provide: RevokeSessionsUseCase,
-    useFactory: (sessionRepo) => new RevokeSessionsUseCase(sessionRepo),
-    inject: [REFRESH_SESSION_REPOSITORY_TOKEN],
+    useFactory: (sessionRepo, uow) => new RevokeSessionsUseCase(sessionRepo, uow),
+    inject: [REFRESH_SESSION_REPOSITORY_TOKEN, AUTH_UNIT_OF_WORK_TOKEN],
   },
   {
     provide: GetCurrentActorUseCase,
     useFactory: (userRepo) => new GetCurrentActorUseCase(userRepo),
     inject: [USER_ACCOUNT_REPOSITORY_TOKEN],
+  },
+  {
+    provide: ProcessDomainReactionUseCase,
+    useFactory: (uow, executors, defaultEm) =>
+      new ProcessDomainReactionUseCase(uow, executors, defaultEm),
+    inject: [AUTH_UNIT_OF_WORK_TOKEN, 'ReactionExecutors', 'DefaultEntityManager'],
   },
 ];
 
@@ -114,7 +141,7 @@ const RepositoryProviders: Provider[] = [
   {
     provide: USER_ACCOUNT_REPOSITORY_TOKEN,
     useFactory: (em: EntityManager) => new TypeOrmUserAccountRepository(em),
-    inject: [getEntityManagerToken('auth')], // Injected from Named Connection 'auth'
+    inject: [getEntityManagerToken('auth')],
   },
   {
     provide: REFRESH_SESSION_REPOSITORY_TOKEN,
@@ -122,9 +149,13 @@ const RepositoryProviders: Provider[] = [
     inject: [getEntityManagerToken('auth')],
   },
   {
-    provide: UNIT_OF_WORK_TOKEN,
-    useFactory: (em: EntityManager) => new TypeOrmUnitOfWork(em),
-    inject: [getEntityManagerToken('auth')],
+    provide: 'DefaultEntityManager',
+    useExisting: getEntityManagerToken('auth'),
+  },
+  {
+    provide: AUTH_UNIT_OF_WORK_TOKEN,
+    useFactory: (em: EntityManager, eventBus: EventBus) => new TypeOrmAuthUnitOfWork(em, eventBus),
+    inject: [getEntityManagerToken('auth'), EventBus],
   },
 ];
 
@@ -164,6 +195,7 @@ const CQRSHandlers = [
   ChangePasswordNestHandler,
   RevokeSessionsNestHandler,
   GetCurrentActorNestHandler,
+  ProcessDomainReactionNestHandler,
 ];
 
 @Module({
@@ -179,7 +211,7 @@ const CQRSHandlers = [
         DomainReactionDeliveryEntity,
         IntegrationOutboxEntity,
       ],
-      'auth', // bound to Named Connection 'auth'
+      'auth',
     ),
   ],
   controllers: [AuthController],
@@ -189,11 +221,28 @@ const CQRSHandlers = [
     ...SecurityProviders,
     ...SharedProviders,
     ...CQRSHandlers,
+    AuditSecurityAlertReaction,
+    {
+      provide: 'ReactionExecutors',
+      useFactory: (alertRx) => [alertRx],
+      inject: [AuditSecurityAlertReaction],
+    },
+    {
+      provide: LocalEventDispatcher,
+      useFactory: (em: EntityManager, eventBus: EventBus) => new LocalEventDispatcher(em, eventBus),
+      inject: [getEntityManagerToken('auth'), EventBus],
+    },
+    {
+      provide: DurableReactionWorker,
+      useFactory: (em: EntityManager, useCase: ProcessDomainReactionUseCase) =>
+        new DurableReactionWorker(em, useCase),
+      inject: [getEntityManagerToken('auth'), ProcessDomainReactionUseCase],
+    },
     {
       provide: AUTH_MODULE_API_TOKEN,
       useClass: AuthModuleApiFacade,
     },
   ],
-  exports: [AUTH_MODULE_API_TOKEN, JWT_VERIFIER_TOKEN],
+  exports: [AUTH_MODULE_API_TOKEN, JWT_VERIFIER_TOKEN, LocalEventDispatcher, DurableReactionWorker],
 })
 export class AuthModule {}

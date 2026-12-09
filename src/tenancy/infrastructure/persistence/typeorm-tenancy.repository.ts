@@ -3,24 +3,23 @@ import { TenancyRepository } from '../../application/ports/tenancy.repository';
 import { Tenancy } from '../../domain/model/tenancy.aggregate';
 import { TenancyEntity } from './tenancy.entity';
 import { TenancyMapper } from './tenancy.mapper';
-import { SaveOptions } from '../../../shared/application/ports/save-options.interface';
+import { TenancyTransaction } from '../../application/ports/tenancy-unit-of-work.port';
+import { TypeOrmTenancyTransaction } from './typeorm-unit-of-work';
 import { EventPersistenceHelper } from './event-persistence.helper';
+import { OptimisticConcurrencyError } from '../../../shared/domain/optimistic-concurrency.error';
 
 export class TypeOrmTenancyRepository implements TenancyRepository {
   constructor(private readonly defaultEntityManager: EntityManager) {}
 
-  private getRepository(transactionalEntityManager?: unknown) {
-    const manager = (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
-    return manager.getRepository(TenancyEntity);
+  private getManager(transaction?: TenancyTransaction): EntityManager {
+    return transaction
+      ? (transaction as TypeOrmTenancyTransaction).entityManager
+      : this.defaultEntityManager;
   }
 
-  private getManager(transactionalEntityManager?: unknown): EntityManager {
-    return (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
-  }
-
-  public async findById(id: string, transactionalEntityManager?: unknown): Promise<Tenancy | null> {
-    const repo = this.getRepository(transactionalEntityManager);
-    const entity = await repo.findOne({ where: { id } });
+  public async findById(id: string, transaction?: TenancyTransaction): Promise<Tenancy | null> {
+    const manager = this.getManager(transaction);
+    const entity = await manager.findOne(TenancyEntity, { where: { id } });
     return entity ? TenancyMapper.toDomain(entity) : null;
   }
 
@@ -29,14 +28,15 @@ export class TypeOrmTenancyRepository implements TenancyRepository {
     startDate: Date,
     endDate: Date,
     excludeTenancyId?: string,
-    transactionalEntityManager?: unknown,
+    transaction?: TenancyTransaction,
   ): Promise<boolean> {
-    const repo = this.getRepository(transactionalEntityManager);
+    const manager = this.getManager(transaction);
+    const repo = manager.getRepository(TenancyEntity);
     const query = repo
       .createQueryBuilder('tenancy')
       .where('tenancy.rental_unit_id = :rentalUnitId', { rentalUnitId })
       .andWhere('tenancy.status IN (:...statuses)', { statuses: ['ACTIVE', 'RESERVED'] })
-      // Date overlap check: (startDate <= existingEndDate) && (endDate >= existingStartDate)
+      // Date overlap check
       .andWhere('tenancy.start_date <= :endDate', { endDate })
       .andWhere('tenancy.end_date >= :startDate', { startDate });
 
@@ -48,35 +48,49 @@ export class TypeOrmTenancyRepository implements TenancyRepository {
     return !!overlap;
   }
 
-  public async save(tenancy: Tenancy, options?: SaveOptions): Promise<void> {
-    const txManager = this.getManager(options?.transactionalEntityManager);
-    const repo = txManager.getRepository(TenancyEntity);
+  public async save(
+    tenancy: Tenancy,
+    expectedVersion: number,
+    transaction: TenancyTransaction,
+  ): Promise<void> {
+    const tx = transaction as TypeOrmTenancyTransaction;
+    const repo = tx.entityManager.getRepository(TenancyEntity);
     const entity = TenancyMapper.toEntity(tenancy);
 
-    const currentVersion = tenancy.getVersion();
-    const existing = await repo.findOne({ where: { id: tenancy.id } });
-    if (existing) {
-      if (existing.version !== currentVersion - 1) {
-        throw new Error('Optimistic Lock Conflict: version mismatch.');
-      }
-      entity.version = currentVersion;
-      await repo.save(entity);
+    if (expectedVersion === 0) {
+      await repo.insert(entity);
     } else {
-      entity.version = 0;
-      await repo.save(entity);
+      const result = await repo.update(
+        { id: tenancy.id, version: expectedVersion },
+        {
+          rentalUnitId: entity.rentalUnitId,
+          tenantId: entity.tenantId,
+          startDate: entity.startDate,
+          endDate: entity.endDate,
+          status: entity.status,
+          noticeDate: entity.noticeDate,
+          version: entity.version, // setting to tenancy.getVersion(), which is N+1
+        },
+      );
+
+      if (result.affected === 0) {
+        throw new OptimisticConcurrencyError(
+          `Optimistic Lock Conflict: Tenancy ${tenancy.id} has version mismatch (expected ${expectedVersion}).`,
+        );
+      }
     }
 
-    // Save pending domain events atomically
+    tx.registerAggregate(tenancy);
+
     const pendingEvents = tenancy.peekPendingDomainEvents();
     if (pendingEvents.length > 0) {
       await EventPersistenceHelper.persistEvents(
         pendingEvents,
-        txManager,
-        options?.commandId || '00000000-0000-0000-0000-000000000000',
-        options?.correlationId || '00000000-0000-0000-0000-000000000000',
-        options?.causationId,
+        tx.entityManager,
+        tx.commandId,
+        tx.correlationId,
+        tx.causationId,
       );
-      tenancy.acknowledgeCommittedDomainEvents(pendingEvents.map((e) => e.eventId));
     }
   }
 }

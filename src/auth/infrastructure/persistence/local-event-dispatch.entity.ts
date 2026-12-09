@@ -17,6 +17,12 @@ export class LocalEventDispatchEntity {
   @Column({ name: 'dispatched_at', type: 'timestamp', nullable: true })
   dispatchedAt!: Date | null;
 
+  @Column({ name: 'lease_owner', type: 'varchar', length: 255, nullable: true })
+  leaseOwner!: string | null;
+
+  @Column({ name: 'lease_until', type: 'timestamp', nullable: true })
+  leaseUntil!: Date | null;
+
   @Column({ name: 'last_error', type: 'text', nullable: true })
   lastError!: string | null;
 }

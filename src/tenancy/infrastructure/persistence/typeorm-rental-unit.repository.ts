@@ -3,55 +3,62 @@ import { RentalUnitRepository } from '../../application/ports/rental-unit.reposi
 import { RentalUnit } from '../../domain/model/rental-unit.aggregate';
 import { RentalUnitEntity } from './rental-unit.entity';
 import { RentalUnitMapper } from './rental-unit.mapper';
-import { SaveOptions } from '../../../shared/application/ports/save-options.interface';
+import { TenancyTransaction } from '../../application/ports/tenancy-unit-of-work.port';
+import { TypeOrmTenancyTransaction } from './typeorm-unit-of-work';
+import { OptimisticConcurrencyError } from '../../../shared/domain/optimistic-concurrency.error';
 
 export class TypeOrmRentalUnitRepository implements RentalUnitRepository {
   constructor(private readonly defaultEntityManager: EntityManager) {}
 
-  private getRepository(transactionalEntityManager?: unknown) {
-    const manager = (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
-    return manager.getRepository(RentalUnitEntity);
+  private getManager(transaction?: TenancyTransaction): EntityManager {
+    return transaction
+      ? (transaction as TypeOrmTenancyTransaction).entityManager
+      : this.defaultEntityManager;
   }
 
-  private getManager(transactionalEntityManager?: unknown): EntityManager {
-    return (transactionalEntityManager as EntityManager) || this.defaultEntityManager;
-  }
-
-  public async findById(
-    id: string,
-    transactionalEntityManager?: unknown,
-  ): Promise<RentalUnit | null> {
-    const repo = this.getRepository(transactionalEntityManager);
-    const entity = await repo.findOne({ where: { id } });
+  public async findById(id: string, transaction?: TenancyTransaction): Promise<RentalUnit | null> {
+    const manager = this.getManager(transaction);
+    const entity = await manager.findOne(RentalUnitEntity, { where: { id } });
     return entity ? RentalUnitMapper.toDomain(entity) : null;
   }
 
   public async findAllByOwnerId(
     ownerId: string,
-    transactionalEntityManager?: unknown,
+    transaction?: TenancyTransaction,
   ): Promise<RentalUnit[]> {
-    const repo = this.getRepository(transactionalEntityManager);
-    const entities = await repo.find({ where: { ownerId } });
+    const manager = this.getManager(transaction);
+    const entities = await manager.find(RentalUnitEntity, { where: { ownerId } });
     return entities.map((entity) => RentalUnitMapper.toDomain(entity));
   }
 
-  public async save(unit: RentalUnit, options?: SaveOptions): Promise<void> {
-    const txManager = this.getManager(options?.transactionalEntityManager);
-    const repo = txManager.getRepository(RentalUnitEntity);
+  public async save(
+    unit: RentalUnit,
+    expectedVersion: number,
+    transaction: TenancyTransaction,
+  ): Promise<void> {
+    const tx = transaction as TypeOrmTenancyTransaction;
+    const repo = tx.entityManager.getRepository(RentalUnitEntity);
     const entity = RentalUnitMapper.toEntity(unit);
 
-    const currentVersion = unit.getVersion();
-    const existing = await repo.findOne({ where: { id: unit.id } });
-    if (existing) {
-      if (existing.version !== currentVersion) {
-        throw new Error('Optimistic Lock Conflict: version mismatch.');
-      }
-      entity.version = currentVersion + 1;
-      await repo.save(entity);
-      unit.incrementVersion(); // increment ONLY on update!
+    if (expectedVersion === 0) {
+      await repo.insert(entity);
     } else {
-      entity.version = 0;
-      await repo.save(entity);
+      const result = await repo.update(
+        { id: unit.id, version: expectedVersion },
+        {
+          ownerId: entity.ownerId,
+          address: entity.address,
+          version: entity.version, // setting it to unit.getVersion(), which is N+1
+        },
+      );
+
+      if (result.affected === 0) {
+        throw new OptimisticConcurrencyError(
+          `Optimistic Lock Conflict: RentalUnit ${unit.id} has version mismatch (expected ${expectedVersion}).`,
+        );
+      }
     }
+
+    tx.registerAggregate(unit);
   }
 }

@@ -66,6 +66,7 @@ export class UserAccount extends AggregateRoot<string> {
     occurredAt: string,
   ): UserAccount {
     const user = new UserAccount(id, email, passwordHash, role, UserStatus.ACTIVE);
+    user.incrementVersion();
     user.recordDomainEvent(
       new UserRegisteredDomainEvent(
         id,
@@ -73,7 +74,7 @@ export class UserAccount extends AggregateRoot<string> {
         { email: email.value, role },
         occurredAt,
         eventId,
-        0,
+        user.getVersion(),
       ),
     );
     return user;

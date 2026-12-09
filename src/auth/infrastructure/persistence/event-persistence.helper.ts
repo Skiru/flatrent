@@ -1,4 +1,5 @@
 import { EntityManager } from 'typeorm';
+import { createHash } from 'crypto';
 import { DomainEvent } from '../../../shared/domain/domain-event.interface';
 import { DomainEventJournalEntity } from './domain-event-journal.entity';
 import { LocalEventDispatchEntity } from './local-event-dispatch.entity';
@@ -12,6 +13,10 @@ import {
 
 interface RichDomainEvent extends DomainEvent {
   readonly actorId?: string;
+}
+
+export function computeSha256(data: string): string {
+  return createHash('sha256').update(data).digest('hex');
 }
 
 export class EventPersistenceHelper {
@@ -43,7 +48,6 @@ export class EventPersistenceHelper {
       journalEntry.module = 'auth';
       journalEntry.aggregateType = event.aggregateType;
       journalEntry.aggregateId = event.aggregateId;
-      // We number aggregate_version and event_index sequence to satisfy UNIQUE constraint!
       journalEntry.aggregateVersion = event.aggregateVersion;
       journalEntry.eventIndex = index;
       journalEntry.occurredAt = occurredDate;
@@ -52,6 +56,7 @@ export class EventPersistenceHelper {
       journalEntry.correlationId = correlationId;
       journalEntry.causationId = causationId || null;
       journalEntry.payloadJson = JSON.stringify(event.payload);
+      journalEntry.payloadHash = computeSha256(journalEntry.payloadJson);
 
       await journalRepo.save(journalEntry);
 
@@ -62,6 +67,8 @@ export class EventPersistenceHelper {
       dispatchRow.attemptCount = 0;
       dispatchRow.availableAt = occurredDate;
       dispatchRow.dispatchedAt = null;
+      dispatchRow.leaseOwner = null;
+      dispatchRow.leaseUntil = null;
       dispatchRow.lastError = null;
 
       await dispatchRepo.save(dispatchRow);
@@ -78,6 +85,8 @@ export class EventPersistenceHelper {
         deliveryRow.attemptCount = 0;
         deliveryRow.availableAt = occurredDate;
         deliveryRow.processedAt = null;
+        deliveryRow.leaseOwner = null;
+        deliveryRow.leaseUntil = null;
         deliveryRow.lastError = null;
 
         await deliveryRepo.save(deliveryRow);

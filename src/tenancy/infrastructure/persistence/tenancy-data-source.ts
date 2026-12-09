@@ -11,6 +11,7 @@ import { InboxEntity } from './inbox.entity';
 import { RentalUnitReadinessProjectionEntity } from './rental-unit-readiness-projection.entity';
 import { CreateTenancySchema1721382500000 } from './migrations/1721382500000-create-tenancy-schema';
 import { CreateReadinessProjectionTable1721382600000 } from './migrations/1721382600000-create-readiness-projection-table';
+import { AddLeaseFields1721382610000 } from './migrations/1721382610000-add-lease-fields';
 
 export const tenancyDataSourceOptions: DataSourceOptions = {
   type: 'postgres',
@@ -29,7 +30,11 @@ export const tenancyDataSourceOptions: DataSourceOptions = {
     InboxEntity,
     RentalUnitReadinessProjectionEntity,
   ],
-  migrations: [CreateTenancySchema1721382500000, CreateReadinessProjectionTable1721382600000],
+  migrations: [
+    CreateTenancySchema1721382500000,
+    CreateReadinessProjectionTable1721382600000,
+    AddLeaseFields1721382610000,
+  ],
   synchronize: false,
   logging: false,
 };

@@ -54,4 +54,7 @@ export class DomainEventJournalEntity {
 
   @Column({ name: 'payload_json', type: 'text' })
   payloadJson!: string;
+
+  @Column({ name: 'payload_hash', type: 'varchar', length: 64 })
+  payloadHash!: string;
 }

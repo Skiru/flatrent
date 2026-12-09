@@ -6,6 +6,7 @@ import { HandoverProtocolNotFoundError } from '../confirm-handover/confirm-hando
 import { TenancyNotFoundError } from '../confirm-handover/confirm-handover.command';
 import { Clock } from '../../../../shared/domain/clock.interface';
 import { IdGenerator } from '../../../../shared/application/ports/id-generator.interface';
+import { TenancyUnitOfWork } from '../../ports/tenancy-unit-of-work.port';
 
 export class ActivateTenancyUseCase {
   constructor(
@@ -14,32 +15,39 @@ export class ActivateTenancyUseCase {
     private readonly readinessPort: RentalUnitReadinessPort,
     private readonly idGenerator: IdGenerator,
     private readonly clock: Clock,
+    private readonly unitOfWork: TenancyUnitOfWork,
   ) {}
 
   public async execute(command: ActivateTenancyCommand): Promise<ActivateTenancyResult> {
-    const tenancy = await this.tenancyRepository.findById(command.tenancyId);
-    if (!tenancy) {
-      throw new TenancyNotFoundError();
-    }
+    const uowResult = await this.unitOfWork.execute(async (tx) => {
+      const tenancy = await this.tenancyRepository.findById(command.tenancyId, tx);
+      if (!tenancy) {
+        throw new TenancyNotFoundError();
+      }
 
-    // Fail-closed readiness and gap check before activating the lease
-    await this.readinessPort.assertReadyToLease(tenancy.getRentalUnitId());
+      const expectedVersion = tenancy.getVersion();
 
-    const handover = await this.handoverRepository.findById(command.handoverProtocolId);
-    if (!handover) {
-      throw new HandoverProtocolNotFoundError();
-    }
+      // Fail-closed readiness and gap check before activating the lease
+      await this.readinessPort.assertReadyToLease(tenancy.getRentalUnitId());
 
-    const eventId = this.idGenerator.generate();
-    const occurredAt = this.clock.nowIso();
+      const handover = await this.handoverRepository.findById(command.handoverProtocolId, tx);
+      if (!handover) {
+        throw new HandoverProtocolNotFoundError();
+      }
 
-    tenancy.activate(handover, occurredAt, eventId);
+      const eventId = this.idGenerator.generate();
+      const occurredAt = this.clock.nowIso();
 
-    await this.tenancyRepository.save(tenancy);
+      tenancy.activate(handover, occurredAt, eventId);
 
-    return {
-      tenancyId: tenancy.id,
-      status: tenancy.getStatus(),
-    };
+      await this.tenancyRepository.save(tenancy, expectedVersion, tx);
+
+      return {
+        tenancyId: tenancy.id,
+        status: tenancy.getStatus(),
+      };
+    });
+
+    return uowResult.result;
   }
 }
